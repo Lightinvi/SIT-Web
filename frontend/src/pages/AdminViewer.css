@@ -78,3 +78,8 @@
   .admin-tools a { padding: 20px; }
   .admin-sync-button { width: 100%; }
 }
+.admin-osu-form { display: grid; gap: 12px; margin-top: 20px; }
+.admin-osu-form input { width: 100%; padding: 10px; border: 1px solid #a8b2bd; border-radius: 6px; font: inherit; }
+.admin-osu-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; margin-top: 12px; }
+.admin-osu-dialog h2 { margin: 0 0 12px; }
+.admin-osu-dialog p { margin: 6px 0; }

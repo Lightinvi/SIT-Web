@@ -52,6 +52,46 @@ class AdminTests(unittest.TestCase):
             session['csrf'] = 'test'
         self.live = {'user': {'id': '111'}, 'roles': [ADMIN]}
 
+    def test_osu_account_link_self_and_admin_permissions(self):
+        headers = {'X-CSRF-Token': 'test'}
+        member = self.app.test_client()
+        with member.session_transaction() as session:
+            session['login_id'] = '222'
+            session['csrf'] = 'test'
+
+        def get_profile(path):
+            uid = int(path.rsplit('/', 1)[1])
+            return {'id': uid, 'username': f'osu-{uid}', 'avatar_url': 'https://a.ppy.sh/123'}
+
+        with patch.dict('os.environ', {'OSU_CLIENT_ID': 'test', 'OSU_CLIENT_SECRET': 'test'}), patch(
+                'app.services.osu_accounts.OsuAPI.get', side_effect=get_profile) as get:
+            self.assertEqual(member.post('/api/osu/account', json={'profile': '123'}).status_code, 403)
+            self.assertEqual(member.post('/api/osu/account', json={'profile': 'https://example.com/users/123'}, headers=headers).status_code, 400)
+            get.assert_not_called()
+            response = member.post('/api/osu/account', json={'profile': 'https://osu.ppy.sh/users/123/osu', 'discord_user_id': '111'}, headers=headers)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json['account']['discord_user_id'], '222')
+            self.assertEqual(response.json['account']['osu_user_id'], 123)
+            self.assertEqual(member.get('/api/osu').json['account']['osu_username'], 'osu-123')
+            self.assertIsNone(self.client.get('/api/osu/account').json['account'])
+            self.assertEqual(self.client.post('/api/osu/account', json={'profile': '123'}, headers=headers).status_code, 409)
+            with patch.object(self.service, '_request', return_value={'user': {'id': '222'}, 'roles': [MEMBER]}):
+                self.assertEqual(member.get('/api/admin/osu/accounts').status_code, 403)
+                self.assertEqual(member.post('/api/admin/osu/accounts/111', json={'profile': '789'}, headers=headers).status_code, 403)
+            with patch.object(self.service, '_request', return_value=self.live):
+                self.assertEqual(self.client.post('/api/admin/osu/accounts/222', json={'profile': '456'}).status_code, 403)
+                self.assertEqual(self.client.post('/api/admin/osu/accounts/999', json={'profile': '456'}, headers=headers).status_code, 404)
+                response = self.client.post('/api/admin/osu/accounts/222', json={'profile': '456'}, headers=headers)
+                self.assertEqual(response.status_code, 200)
+                rows = self.client.get('/api/admin/osu/accounts').json['members']
+                linked = next(row for row in rows if row['discord_user_id'] == '222')
+                self.assertEqual(linked['osu_user_id'], 456)
+                self.assertEqual(self.client.post('/api/admin/osu/accounts/222', json={'profile': None}, headers=headers).status_code, 200)
+                self.assertIsNone(member.get('/api/osu/account').json['account'])
+            self.assertEqual(member.post('/api/osu/account', json={'profile': '789'}, headers=headers).status_code, 200)
+            self.assertEqual(member.post('/api/osu/account', json={'profile': None}, headers=headers).status_code, 200)
+            self.assertIsNone(member.get('/api/osu/account').json['account'])
+
     def test_wardogs_update_requires_admin_and_csrf(self):
         """Protect background refresh with the same live authorization as other tools."""
         cache = self.app.extensions['wardogs']

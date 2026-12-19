@@ -1,0 +1,113 @@
+.osu-page { padding: 32px 0 56px; min-height: 70vh; }
+.osu-back { display: inline-flex; align-items: center; gap: 8px; color: #176a61; }
+.osu-page h1 { font-size: 32px; margin: 20px 0; }
+.osu-page h2 { font-size: 24px; margin: 20px 0; }
+.osu-page h3 { margin: 20px 0 12px; }
+.osu-tabs { display: flex; flex-wrap: wrap; gap: 8px; border-bottom: 1px solid #d7dfdf; padding-bottom: 12px; }
+.osu-tabs a { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-radius: 6px; text-decoration: none; color: #263a42; }
+.osu-tabs a.active { background: #f9e7f0; color: #9e3367; font-weight: 650; }
+.osu-warning, .osu-error { padding: 12px; border-radius: 6px; background: #fff1de; color: #805218; margin-top: 16px; }
+.osu-error { background: #fbe5e5; color: #9b3030; }
+.osu-menu, .osu-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 16px; margin: 20px 0; }
+.osu-menu a, .osu-stats > div, .osu-panel, .osu-list-card { border: 1px solid #d7dfdf; background: white; padding: 18px; border-radius: 8px; color: #263a42; }
+.osu-menu a, .osu-room-link, .osu-stats > div { display: flex; flex-direction: column; gap: 12px; text-decoration: none; }
+.osu-menu a:hover, .osu-list-card:hover { border-color: #b64c80; background: #fff7fb; }
+.osu-list { display: grid; gap: 12px; margin-top: 20px; }
+.osu-list-card span, .osu-stats span { color: #64777c; font-size: 14px; }
+.osu-stats strong { font-size: 22px; }
+.osu-panel { margin: 16px 0; }
+.osu-form { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end; padding: 14px 0; }
+.osu-page label { display: flex; flex-direction: column; gap: 6px; flex: 1; min-width: 160px; font-size: 14px; }
+.osu-page input, .osu-page select { width: 100%; padding: 10px; border: 1px solid #cbd5d5; border-radius: 6px; background: white; color: #263a42; font: inherit; }
+.osu-page button { border: 0; border-radius: 6px; background: #a33e71; color: white; padding: 11px 16px; font: inherit; cursor: pointer; }
+.osu-page button:disabled { opacity: .5; cursor: default; }
+.osu-heading, .osu-actions { display: flex; gap: 10px; align-items: center; justify-content: space-between; flex-wrap: wrap; }
+.osu-table { overflow-x: auto; margin: 12px 0 24px; }
+.osu-table table { width: 100%; border-collapse: collapse; background: white; }
+.osu-table th, .osu-table td { text-align: left; padding: 12px; border-bottom: 1px solid #d7dfdf; white-space: nowrap; }
+.osu-table th { background: #f5f3f5; }
+.osu-page a:not(.osu-tabs a):not(.osu-menu a):not(.osu-room-link):not(.osu-list-card) { color: #176a61; }
+.osu-page button { display: inline-flex; align-items: center; justify-content: center; gap: 7px; }
+.osu-beatmap-card { display: flex; gap: 20px; align-items: stretch; overflow: hidden; border: 1px solid #d7dfdf; border-radius: 10px; background: #fff; }
+.osu-beatmap-cover { width: 38%; min-width: 220px; display: block; flex-shrink: 0; }
+.osu-beatmap-cover img { width: 100%; height: 100%; min-height: 180px; object-fit: cover; display: block; }
+.osu-beatmap-content { min-width: 0; flex: 1; padding: 18px 20px 18px 0; }
+.osu-beatmap-content:only-child { padding: 18px; }
+.osu-beatmap-title { font-size: 22px; font-weight: 700; overflow-wrap: anywhere; }
+.osu-beatmap-content p { margin: 6px 0 10px; color: #64777c; }
+.osu-beatmap-difficulty { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.osu-beatmap-difficulty strong { color: #a33e71; }
+.osu-beatmap-stats { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; margin: 16px 0 0; }
+.osu-beatmap-stats div { background: #f6f3f5; border-radius: 6px; padding: 8px; text-align: center; }
+.osu-beatmap-stats dt { color: #64777c; font-size: 12px; }
+.osu-beatmap-stats dd { margin: 2px 0 0; font-weight: 650; }
+.osu-mods { display: flex; gap: 4px; flex-wrap: wrap; }
+.osu-mods span { padding: 3px 7px; border-radius: 4px; background: #f9e7f0; color: #9e3367; font-weight: 650; font-size: 12px; }
+@media (max-width: 630px) {
+  .osu-beatmap-card { flex-direction: column; gap: 0; }
+  .osu-beatmap-cover { width: 100%; min-width: 0; }
+  .osu-beatmap-cover img { height: 150px; min-height: 0; }
+  .osu-beatmap-content { padding: 16px; }
+}
+.osu-beatmap-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.osu-beatmap-length { color: #64777c; font-size: 14px; white-space: nowrap; flex-shrink: 0; padding-top: 4px; }
+.osu-game-history { display: grid; align-content: start; grid-auto-rows: max-content; gap: 10px; max-height: 430px; overflow-y: auto; scrollbar-gutter: stable; margin: 12px 0 24px; }
+.osu-game { border: 1px solid #d7dfdf; background: #fff; border-radius: 8px; overflow: hidden; }
+.osu-game summary { display: flex; align-items: center; justify-content: space-between; gap: 14px; min-height: 76px; box-sizing: border-box; padding: 14px 18px; cursor: pointer; list-style: none; }
+.osu-game summary::-webkit-details-marker { display: none; }
+.osu-game summary div { min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.osu-game summary strong { overflow-wrap: anywhere; }
+.osu-game summary span { color: #64777c; font-size: 13px; }
+.osu-game summary svg { flex-shrink: 0; color: #64777c; }
+.osu-game[open] summary { background: #f9f5f8; border-bottom: 1px solid #d7dfdf; }
+.osu-game[open] summary svg { transform: rotate(180deg); }
+.osu-game-content { padding: 12px 18px; }
+.osu-game-content .osu-table { margin: 10px 0 0; }
+.osu-dialog { width: min(460px, calc(100% - 32px)); max-height: calc(100vh - 32px); margin: auto; padding: 24px; border: 1px solid #d7dfdf; border-radius: 12px; background: white; color: #263a42; box-shadow: 0 16px 48px #263a4230; }
+.osu-dialog::backdrop { background: #14232c80; }
+.osu-dialog h2 { margin: 0 0 18px; }
+.osu-dialog-form { display: grid; gap: 16px; }
+.osu-dialog input, .osu-dialog select { box-sizing: border-box; }
+.osu-dialog-actions { display: flex; justify-content: flex-end; gap: 10px; flex-wrap: wrap; margin-top: 12px; }
+.osu-page .osu-secondary-button { color: #263a42; background: #edf1f1; }
+.osu-page .osu-danger-button { background: #a43342; }
+.osu-star-range { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.osu-star-range label { min-width: 0; }
+.osu-playlist-filters > label { flex: 2; }
+.osu-playlist-filters > .osu-star-range { flex: 1; min-width: 220px; }
+.osu-playlist-info { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 16px; padding: 16px; border: 1px solid #d7dfdf; border-radius: 8px; background: #fff; }
+.osu-playlist-info dt { font-size: 13px; color: #64777c; }
+.osu-playlist-info dd { margin: 5px 0 0; overflow-wrap: anywhere; }
+.osu-member-select { margin-top: 6px; }
+.osu-page .osu-member-select input { padding: 0; border: 0; }
+.osu-member-select .osu-member__control { border-color: #cbd5d5; border-radius: 6px; }
+.osu-member-select .osu-member__multi-value { background: #f9e7f0; }
+.osu-member-select .osu-member__multi-value__label { color: #9e3367; }
+.osu-member-select .osu-member__menu { z-index: 3; }
+.osu-playlist-map { display: flex; align-items: center; gap: 10px; min-width: 200px; white-space: normal; }
+.osu-playlist-map img { width: 72px; height: 42px; object-fit: cover; border-radius: 4px; flex-shrink: 0; }
+.osu-account-panel { max-width: 760px; }
+.osu-account-profile { display: flex; align-items: center; gap: 16px; }
+.osu-account-profile img { width: 72px; height: 72px; border-radius: 10px; object-fit: cover; }
+.osu-account-profile p { margin: 4px 0; color: #64777c; }
+
+.osu-list-card { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px 24px; }
+.osu-room-link { flex: 1; min-width: 180px; color: #263a42; }
+.osu-room-playlist { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.osu-room-playlist a, .osu-room-playlist-link { color: #176a61; font-weight: 600; }
+.osu-room-playlist-link { padding: 10px 0; }
+
+.osu-playlist-card { text-decoration: none; }
+.osu-playlist-card-title { flex: 1; min-width: 180px; display: flex; flex-direction: column; gap: 12px; overflow-wrap: anywhere; }
+.osu-playlist-card-range { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.osu-playlist-card:focus-visible { outline: 2px solid #a33e71; outline-offset: 3px; }
+.osu-ranking-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin: 12px 0 28px; }
+.osu-ranking-panel { padding: 16px; border: 1px solid #d7dfdf; border-radius: 8px; background: white; min-width: 0; }
+.osu-ranking-panel h3 { margin: 0 0 12px; font-size: 17px; }
+.osu-ranking-table { max-height: 264px; overflow: auto; scrollbar-gutter: stable; margin: 0; }
+.osu-ranking-table th, .osu-ranking-table td { height: 44px; line-height: 20px; padding: 8px 12px; }
+.osu-ranking-table th { position: sticky; top: 0; z-index: 1; }
+.osu-ranking-table td:first-child { color: #64777c; font-weight: 600; }
+.osu-ranking-table td:nth-child(3) strong { color: #9e3367; }
+.osu-ranking-map-picker { max-width: 720px; margin: 12px 0; }
+@media (max-width: 850px) { .osu-ranking-grid { grid-template-columns: minmax(0, 1fr); } }

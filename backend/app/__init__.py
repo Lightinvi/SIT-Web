@@ -73,6 +73,8 @@ def create_app(config=None):
     from app.api.daily_spinner import spinner_bp
     from app.api.blackjack import blackjack_bp
     from app.api.prediction import prediction_bp
+    from app.api.osu import osu_bp
+    app.register_blueprint(osu_bp, url_prefix="/api/osu")
 
     app.register_blueprint(auth_bp, url_prefix="/api/auth")
     app.register_blueprint(admin_bp, url_prefix="/api/admin")

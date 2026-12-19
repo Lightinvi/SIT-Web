@@ -1,0 +1,294 @@
+"""Exercise osu! registration, IRC snapshots, and idempotent score imports."""
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from app import create_app
+from app.models.member import ensure_member_schema
+from app.services.osu import Monitor, ensure_schema, sync_match
+from app.sql import SQLManager
+
+
+class OsuTests(unittest.TestCase):
+    def test_room_playlist_and_score_import(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = create_app({'TESTING': True, 'SECRET_KEY': 'test',
+                              'SQL_DATABASE_PATH': str(Path(directory) / 'test.db'),
+                              'LOG_DIRECTORY': directory})
+            client = app.test_client()
+            self.assertEqual(client.get('/api/osu').status_code, 401)
+            with client.session_transaction() as session:
+                session['csrf'] = 'test'
+            headers = {'X-CSRF-Token': 'test'}
+            with patch('app.api.osu.current_user', return_value={'id': '1'}), patch.dict('os.environ', {'OSU_CLIENT_ID': '', 'OSU_CLIENT_SECRET': ''}):
+                playlist = client.post('/api/osu/playlists', json={'name': 'Test'}, headers=headers).json['id']
+                response = client.post(f'/api/osu/playlists/{playlist}/maps', json={'beatmap': 'https://osu.ppy.sh/beatmapsets/12#osu/34'}, headers=headers)
+                self.assertEqual(response.status_code, 201)
+                room = {'id': 'https://osu.ppy.sh/community/matches/123', 'name': 'Room', 'playlist_id': playlist}
+                self.assertEqual(client.post('/api/osu/rooms', json=room, headers=headers).status_code, 201)
+                self.assertEqual(client.post('/api/osu/rooms', json={**room, 'id': 'https://osu.ppy.sh/mp/123'}, headers=headers).status_code, 409)
+                self.assertEqual(client.post('/api/osu/rooms', json={**room, 'id': 'https://example.com/mp/123'}, headers=headers).status_code, 400)
+                second = client.post('/api/osu/playlists', json={'name': 'Second'}, headers=headers).json['id']
+                self.assertEqual(client.post('/api/osu/rooms/123/playlist', json={'playlist_id': second}, headers=headers).status_code, 200)
+                self.assertEqual(client.get('/api/osu/rooms/123').json['room']['playlist_id'], second)
+                self.assertEqual(client.post('/api/osu/rooms/123/playlist', json={'playlist_id': 999}, headers=headers).status_code, 404)
+                self.assertEqual(client.post('/api/osu/rooms/123/playlist', json={'playlist_id': None}, headers=headers).status_code, 200)
+                self.assertIsNone(client.get('/api/osu/rooms/123').json['room']['playlist_id'])
+                with patch.dict('os.environ', {'OSU_IRC_USERNAME': 'test_bot', 'OSU_IRC_PASSWORD': 'test'}):
+                    self.assertEqual(client.post('/api/osu/rooms/123/refresh', json={}, headers=headers).status_code, 200)
+                    self.assertEqual(client.get('/api/osu/rooms/123').json['room']['refresh_pending'], 1)
+                    self.assertEqual(client.post('/api/osu/rooms/refresh', json={}, headers=headers).status_code, 200)
+                sql = app.extensions['sql']
+                monitor = Monitor(sql)
+                monitor.username = 'test_bot'
+                with sql.transaction() as tx:
+                    monitor.refresh_sent[123] = tx.query('SELECT requested_at FROM osu_room_refresh WHERE room_id=123')[0]['requested_at']
+                with patch.object(monitor, 'send'):
+                    monitor.handle(':test_bot!x JOIN :#mp_123')
+                    monitor.handle(':BanchoBot!x PRIVMSG #mp_123 :Room name: Room')
+                    monitor.handle(':BanchoBot!x PRIVMSG #mp_123 :Beatmap: https://osu.ppy.sh/b/34')
+                    monitor.handle(':BanchoBot!x PRIVMSG #mp_123 :Active mods: Freemod, DoubleTime')
+                    monitor.handle(':BanchoBot!x PRIVMSG #mp_123 :Players: 1')
+                    monitor.handle(':BanchoBot!x PRIVMSG #mp_123 :Slot 1 Not Ready https://osu.ppy.sh/u/9 Player Name [Host / Hidden, HardRock]')
+                detail = client.get('/api/osu/rooms/123').json['room']
+                self.assertEqual(detail['players'], [{'id': 9, 'username': 'Player Name', 'mods': ['DT', 'HD', 'HR']}])
+                self.assertEqual(detail['beatmap_id'], 34)
+                self.assertEqual(detail['refresh_pending'], 0)
+                with patch.object(monitor.api, 'get', return_value={
+                    'id': 34, 'version': 'Hard', 'difficulty_rating': 4.2, 'bpm': 180, 'total_length': 185,
+                    'cs': 4, 'ar': 9, 'accuracy': 8, 'drain': 5,
+                    'beatmapset': {'title': 'Song', 'artist': 'Artist', 'covers': {'cover': 'https://assets.ppy.sh/cover.jpg'}},
+                }) as get:
+                    monitor.cache_beatmap(34)
+                    monitor.cache_beatmap(34)
+                    get.assert_called_once_with('beatmaps/34')
+                beatmap = client.get('/api/osu/rooms/123').json['beatmap']
+                self.assertEqual(beatmap['title'], 'Song')
+                self.assertEqual(beatmap['stars'], 4.2)
+                self.assertEqual(beatmap['total_length'], 185)
+                self.assertEqual(beatmap['od'], 8)
+                self.assertEqual(beatmap['hp'], 5)
+                self.assertEqual(beatmap['cover'], 'https://assets.ppy.sh/cover.jpg')
+                self.assertEqual(client.post(f'/api/osu/playlists/{playlist}/maps', json={'beatmap': 35}, headers=headers).status_code, 201)
+                self.assertEqual(client.post('/api/osu/rooms/123/playlist', json={'playlist_id': playlist}, headers=headers).status_code, 200)
+                self.assertEqual(client.post('/api/osu/rooms/123/random', json={}, headers=headers).status_code, 200)
+                self.assertEqual(client.post('/api/osu/rooms/123/random', json={}, headers=headers).status_code, 409)
+                queued = client.get('/api/osu/rooms/123').json['room']
+                self.assertEqual(queued['random_pending'], 1)
+                self.assertEqual(queued['refresh_pending'], 1)
+                with sql.transaction() as tx:
+                    monitor.refresh_sent[123] = tx.query('SELECT requested_at FROM osu_room_refresh WHERE room_id=123')[0]['requested_at']
+                with patch.object(monitor, 'send') as send:
+                    self.assertTrue(monitor.choose_random_map(123))
+                    send.assert_called_once_with('PRIVMSG #mp_123 :!mp map 35')
+                    monitor.handle(':BanchoBot!x PRIVMSG #mp_123 :Room name: Room')
+                    monitor.handle(':BanchoBot!x PRIVMSG #mp_123 :Beatmap: https://osu.ppy.sh/b/35')
+                    monitor.handle(':BanchoBot!x PRIVMSG #mp_123 :Players: 0')
+                refreshed = client.get('/api/osu/rooms/123').json['room']
+                self.assertEqual(refreshed['beatmap_id'], 35)
+                self.assertEqual(refreshed['random_pending'], 0)
+                self.assertEqual(refreshed['refresh_pending'], 0)
+                event = {'id': 1, 'game': {'id': 7, 'end_time': '2099-01-01T00:00:00Z',
+                         'beatmap_id': 34, 'beatmap': {'id': 34}, 'scores': [
+                             {'user_id': 9, 'score': 555, 'accuracy': 0.9575, 'statistics': {'count_300': 10}}]}}
+                with patch.object(monitor.api, 'get', return_value={
+                    'events': [event], 'first_event_id': 1, 'users': [{'id': 9, 'username': 'Player Name'}],
+                    'match': {'end_time': None},
+                }):
+                    sync_match(sql, monitor.api, detail)
+                    sync_match(sql, monitor.api, detail)
+                history = client.get('/api/osu/players/9').json['scores']
+                self.assertEqual(len(history), 1)
+                self.assertEqual(history[0]['statistics']['count_300'], 10)
+                self.assertEqual(history[0]['accuracy'], 0.9575)
+                self.assertEqual(client.post('/api/osu/rooms/123/stop', json={}, headers=headers).status_code, 200)
+                self.assertEqual(client.get('/api/osu').json['rooms'], [])
+
+
+    def test_accuracy_migration_preserves_existing_scores(self):
+        with tempfile.TemporaryDirectory() as directory:
+            sql = SQLManager(str(Path(directory) / 'old.db'))
+            with sql.transaction(immediate=True) as tx:
+                tx.execute("""CREATE TABLE osu_scores (
+                    room_id INTEGER NOT NULL, game_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+                    username TEXT NOT NULL, beatmap_id INTEGER NOT NULL, title TEXT NOT NULL,
+                    played_at TEXT NOT NULL, score INTEGER NOT NULL, statistics TEXT NOT NULL,
+                    PRIMARY KEY (room_id, game_id, user_id))""")
+                tx.execute('INSERT INTO osu_scores VALUES (?,?,?,?,?,?,?,?,?)',
+                           (1, 2, 3, 'Player', 4, 'Song', '2025-01-01T00:00:00Z', 123, '{}'))
+                ensure_schema(tx)
+                ensure_schema(tx)
+                self.assertEqual(tx.query('SELECT score, accuracy FROM osu_scores'), [{'score': 123, 'accuracy': None}])
+                tx.execute("INSERT INTO osu_beatmaps VALUES (?,?)", (4, '{"id": 4}'))
+            monitor = Monitor(sql)
+            with patch.object(monitor.api, 'get', return_value={'id': 4, 'total_length': 200}) as get:
+                monitor.cache_beatmap(4)
+                monitor.cache_beatmap(4)
+                get.assert_called_once_with('beatmaps/4')
+            with sql.transaction() as tx:
+                self.assertIn('"total_length": 200', tx.query('SELECT metadata FROM osu_beatmaps WHERE id=4')[0]['metadata'])
+
+
+    def test_playlist_owner_editor_and_legacy_permissions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = create_app({'TESTING': True, 'SECRET_KEY': 'test',
+                              'SQL_DATABASE_PATH': str(Path(directory) / 'test.db'),
+                              'LOG_DIRECTORY': directory})
+            sql = app.extensions['sql']
+            with sql.transaction(immediate=True) as tx:
+                # Existing playlists have no recorded creator.
+                tx.execute('CREATE TABLE osu_playlists (id INTEGER PRIMARY KEY, name TEXT NOT NULL)')
+                tx.execute("INSERT INTO osu_playlists VALUES (1, 'Legacy')")
+                ensure_schema(tx)
+                ensure_member_schema(tx)
+                for uid, username in [('1', 'Owner'), ('2', 'Editor'), ('3', 'Other')]:
+                    tx.execute('INSERT INTO member (userId,username,displayName,createdAt,lastLoginAt) VALUES (?,?,?,?,?)',
+                               (uid, username, username, 1, 1))
+            client = app.test_client()
+            with client.session_transaction() as session:
+                session['csrf'] = 'test'
+            headers = {'X-CSRF-Token': 'test'}
+            with patch('app.api.osu.current_user', return_value={'id': '1', 'name': 'Owner'}) as user, patch.dict('os.environ', {'OSU_CLIENT_ID': '', 'OSU_CLIENT_SECRET': ''}):
+                self.assertEqual(client.post('/api/osu/playlists/1/maps', json={'beatmap': 34}, headers=headers).status_code, 403)
+                self.assertEqual(client.post('/api/osu/playlists', json={'name': 'Invalid', 'min_stars': 7, 'max_stars': 3}, headers=headers).status_code, 400)
+                self.assertEqual(client.post('/api/osu/playlists', json={'name': 'Invalid', 'editor_ids': ['99']}, headers=headers).status_code, 400)
+                response = client.post('/api/osu/playlists', json={'name': 'New', 'min_stars': 4, 'max_stars': 6, 'editor_ids': ['2']}, headers=headers)
+                self.assertEqual(response.status_code, 201)
+                pid = response.json['id']
+                path = f'/api/osu/playlists/{pid}'
+                self.assertEqual(client.get('/api/osu/members?q=Editor').json['members'][0]['userId'], '2')
+                self.assertEqual(client.post(path + '/maps', json={'beatmap': 34}, headers=headers).status_code, 201)
+                with patch.dict('os.environ', {'OSU_CLIENT_ID': 'test', 'OSU_CLIENT_SECRET': 'test'}), patch('app.api.osu.OsuAPI.get', return_value={
+                    'beatmaps': [{'id': 34, 'difficulty_rating': 5.25, 'version': 'Hard', 'bpm': 180, 'ar': 9, 'total_length': 205,
+                                 'beatmapset': {'title': 'Keyword Song', 'artist': 'Artist'}}]
+                }) as get:
+                    self.assertEqual(client.post('/api/osu/playlists/refresh', json={}, headers=headers).status_code, 200)
+                    get.assert_called_once_with('beatmaps?ids%5B%5D=34')
+                owned = client.get('/api/osu').json['playlists'][1]
+                self.assertEqual(owned['maps'][0]['stars'], 5.25)
+                self.assertEqual(owned['maps'][0]['bpm'], 180)
+                self.assertEqual(owned['maps'][0]['ar'], 9)
+                self.assertEqual(owned['maps'][0]['total_length'], 205)
+                self.assertIn('Keyword Song', owned['maps'][0]['title'])
+                self.assertTrue(owned['is_owner'])
+                self.assertTrue(owned['can_edit'])
+                self.assertEqual(owned['creator'], 'Owner')
+                self.assertEqual((owned['min_stars'], owned['max_stars']), (4, 6))
+                self.assertEqual(owned['editors'][0]['userId'], '2')
+
+                user.return_value = {'id': '3', 'name': 'Other'}
+                self.assertFalse(client.get('/api/osu').json['playlists'][1]['can_edit'])
+                self.assertEqual(client.post(path + '/maps', json={'beatmap': 35}, headers=headers).status_code, 403)
+                self.assertEqual(client.post(path + '/maps/34/remove', json={}, headers=headers).status_code, 403)
+                self.assertEqual(client.post(path, json={'name': 'Other'}, headers=headers).status_code, 403)
+
+                user.return_value = {'id': '2', 'name': 'Editor'}
+                shared = client.get('/api/osu').json['playlists'][1]
+                self.assertTrue(shared['can_edit'])
+                self.assertFalse(shared['is_owner'])
+                self.assertEqual(client.post(path + '/maps', json={'beatmap': 35}, headers=headers).status_code, 201)
+                self.assertEqual(client.post(path + '/maps/34/remove', json={}, headers=headers).status_code, 200)
+                self.assertEqual(client.post(path, json={'name': 'Editor', 'editor_ids': ['3']}, headers=headers).status_code, 403)
+                self.assertEqual(client.post(path, json={'name': 'Edited', 'min_stars': 5, 'max_stars': 6}, headers=headers).status_code, 200)
+
+                user.return_value = {'id': '1', 'name': 'Owner'}
+                self.assertEqual(client.post(path, json={'name': 'Edited', 'editor_ids': []}, headers=headers).status_code, 200)
+                user.return_value = {'id': '2', 'name': 'Editor'}
+                self.assertEqual(client.post(path + '/maps', json={'beatmap': 36}, headers=headers).status_code, 403)
+
+    def test_playlist_delete_permissions_detaches_rooms_and_keeps_scores(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = create_app({'TESTING': True, 'SECRET_KEY': 'test', 'DISCORD_BOT_TOKEN': 'test',
+                              'SQL_DATABASE_PATH': str(Path(directory) / 'test.db'), 'LOG_DIRECTORY': directory})
+            sql = app.extensions['sql']
+            discord = app.extensions['discord']
+            with sql.transaction(immediate=True) as tx:
+                ensure_schema(tx)
+                ensure_member_schema(tx)
+                for uid in ('1', '2', '3'):
+                    tx.execute('INSERT INTO member (userId,username,createdAt,lastLoginAt) VALUES (?,?,?,?)', (uid, uid, 1, 1))
+            client = app.test_client()
+            with client.session_transaction() as session:
+                session['csrf'] = 'test'
+            headers = {'X-CSRF-Token': 'test'}
+            with patch('app.api.osu.current_user', return_value={'id': '1', 'name': 'Owner'}) as user:
+                pid = client.post('/api/osu/playlists', json={'name': 'Delete me', 'editor_ids': ['2']}, headers=headers).json['id']
+                path = f'/api/osu/playlists/{pid}/delete'
+                with sql.transaction(immediate=True) as tx:
+                    tx.execute('INSERT INTO osu_maps VALUES (?,?,?)', (pid, 34, 'Map'))
+                    tx.execute('INSERT INTO osu_rooms (id,name,playlist_id,random_pending) VALUES (?,?,?,?)', (55, 'Room', pid, 1))
+                    tx.execute('''INSERT INTO osu_scores (room_id,game_id,user_id,username,beatmap_id,title,played_at,score,statistics)
+                        VALUES (?,?,?,?,?,?,?,?,?)''', (55, 1, 2, 'Player', 34, 'Map', '2026-01-01T00:00:00Z', 100, '{}'))
+                self.assertTrue(client.get('/api/osu').json['playlists'][0]['can_delete'])
+                self.assertEqual(client.post(path, json={}).status_code, 403)
+
+                user.return_value = {'id': '2', 'name': 'Editor'}
+                self.assertFalse(client.get('/api/osu').json['playlists'][0]['can_delete'])
+                with patch.object(discord, '_request', return_value={'user': {'id': '2'}, 'roles': ['578156037589172244']}):
+                    self.assertEqual(client.post(path, json={}, headers=headers).status_code, 403)
+
+                user.return_value = {'id': '3', 'name': 'Admin', 'access_role': {'key': 'web_admin'}}
+                self.assertTrue(client.get('/api/osu').json['playlists'][0]['can_delete'])
+                with patch.object(discord, '_request', return_value={'user': {'id': '3'}, 'roles': ['513295891482804250']}):
+                    self.assertEqual(client.post(path, json={}, headers=headers).status_code, 403)
+                with patch.object(discord, '_request', return_value={'user': {'id': '3'}, 'roles': ['1555051124334137468']}):
+                    self.assertEqual(client.post(path, json={}, headers=headers).status_code, 200)
+                with sql.transaction() as tx:
+                    self.assertEqual(tx.query('SELECT * FROM osu_maps WHERE playlist_id=?', (pid,)), [])
+                    self.assertEqual(tx.query('SELECT * FROM osu_playlist_editors WHERE playlist_id=?', (pid,)), [])
+                    self.assertEqual(tx.query('SELECT playlist_id,random_pending FROM osu_rooms WHERE id=55'), [{'playlist_id': None, 'random_pending': 0}])
+                    self.assertEqual(tx.query('SELECT score FROM osu_scores WHERE room_id=55'), [{'score': 100}])
+
+                user.return_value = {'id': '1', 'name': 'Owner'}
+                new_id = client.post('/api/osu/playlists', json={'name': 'New'}, headers=headers).json['id']
+                self.assertGreater(new_id, pid)
+                with patch.object(discord, '_request') as network:
+                    self.assertEqual(client.post(f'/api/osu/playlists/{new_id}/delete', json={}, headers=headers).status_code, 200)
+                    network.assert_not_called()
+
+    def test_rankings_aggregate_players_and_choose_independent_beatmap_bests(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = create_app({'TESTING': True, 'SECRET_KEY': 'test',
+                              'SQL_DATABASE_PATH': str(Path(directory) / 'test.db'), 'LOG_DIRECTORY': directory})
+            sql = app.extensions['sql']
+            with sql.transaction(immediate=True) as tx:
+                ensure_schema(tx)
+                for room, game, user, username, beatmap, score, accuracy in (
+                    (1, 1, 10, 'Old name', 34, 1000, 0.90),
+                    (1, 2, 10, 'Player A', 34, 800, 0.99),
+                    (2, 3, 10, 'Player A', 35, 500, None),
+                    (1, 1, 20, 'Player B', 34, 900, 0.95),
+                    (2, 4, 20, 'Player B', 35, 200, 1.00),
+                    (1, 2, 30, 'Player C', 34, 1200, None),
+                ):
+                    tx.execute('''INSERT INTO osu_scores
+                        (room_id,game_id,user_id,username,beatmap_id,title,played_at,score,statistics,accuracy)
+                        VALUES (?,?,?,?,?,?,?,?,?,?)''',
+                               (room, game, user, username, beatmap, f'Map {beatmap}',
+                                f'2026-01-01T00:00:0{game}Z', score, '{}', accuracy))
+                tx.execute("INSERT INTO osu_beatmaps VALUES (?,?)", (34, '{"stars": 5.4}'))
+            client = app.test_client()
+            self.assertEqual(client.get('/api/osu/rankings').status_code, 401)
+            with patch('app.api.osu.current_user', return_value={'id': '1'}):
+                result = client.get('/api/osu/rankings').json
+                self.assertEqual([player['user_id'] for player in result['players']], [10, 30, 20])
+                a, c, b = result['players']
+                self.assertEqual(a['username'], 'Player A')
+                self.assertEqual(a['total_score'], 2300)
+                self.assertEqual(a['plays'], 3)
+                self.assertEqual(a['accuracy_plays'], 2)
+                self.assertAlmostEqual(a['average_accuracy'], 0.945)
+                self.assertIsNone(c['average_accuracy'])
+                self.assertAlmostEqual(b['average_accuracy'], 0.975)
+                self.assertEqual({entry['beatmap_id'] for entry in result['maps']}, {34, 35})
+                self.assertEqual(next(entry for entry in result['maps'] if entry['beatmap_id'] == 34)['stars'], 5.4)
+
+                ranking = client.get('/api/osu/rankings/maps/34').json
+                self.assertEqual([entry['user_id'] for entry in ranking['scores']], [30, 10, 20])
+                self.assertEqual([entry['user_id'] for entry in ranking['accuracies']], [10, 20])
+                self.assertEqual(ranking['scores'][1]['score'], 1000)
+                self.assertAlmostEqual(ranking['scores'][1]['accuracy'], 0.90)
+                self.assertEqual(ranking['accuracies'][0]['score'], 800)
+                self.assertAlmostEqual(ranking['accuracies'][0]['accuracy'], 0.99)
+                self.assertEqual(client.get('/api/osu/rankings/maps/999').json, {'scores': [], 'accuracies': []})

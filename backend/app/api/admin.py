@@ -11,6 +11,7 @@ from app.api.auth import current_user, database
 from app.models.member import ensure_member_schema
 from app.services.discord import DiscordError
 from app.services.roles import highest_role
+from app.services.osu_accounts import OsuAccountError, ensure_account_schema, set_account
 from app.models.star_shard import ShardError
 
 admin_bp = Blueprint('admin', __name__)
@@ -62,6 +63,14 @@ def authorize():
         expected = session.get('csrf')
         if not expected or not secrets.compare_digest(expected, request.headers.get('X-CSRF-Token', '')):
             return jsonify(error='無效的操作請求。'), 403
+    denied = authorize_web_admin(user)
+    if denied is not None:
+        return denied
+    g.admin_user_id = user['id']
+
+
+def authorize_web_admin(user):
+    """Verify the current Discord role for an already authenticated member."""
     service = current_app.extensions['discord']
     if not service.token:
         return jsonify(error='尚未設定 DISCORD_BOT_TOKEN。'), 503
@@ -72,7 +81,6 @@ def authorize():
     role = highest_role(member.get('roles'))
     if member.get('user', {}).get('id') != user['id'] or member.get('pending') or not role or role['key'] != 'web_admin':
         return jsonify(error='僅限網頁管理員使用。'), 403
-    g.admin_user_id = user['id']
 
 
 @admin_bp.get('/shards/members')
@@ -139,6 +147,29 @@ def grant_shards():
         return jsonify(error='暫時無法確認發放結果，請重試相同操作。'), 503
     current_app.logger.info('System shard grant confirmed: grant=%s administrator=%s', receipt['id'], g.admin_user_id)
     return jsonify(receipt=receipt)
+
+
+@admin_bp.get('/osu/accounts')
+def osu_accounts():
+    with current_app.extensions['sql'].transaction(immediate=True) as tx:
+        ensure_account_schema(tx)
+        members = tx.query("""SELECT m.userId AS discord_user_id, m.username AS discord_username,
+            m.displayName AS discord_name, a.osu_user_id, a.osu_username, a.avatar_url, a.linked_at
+            FROM member m LEFT JOIN osu_account_links a ON a.discord_user_id=m.userId
+            ORDER BY coalesce(m.displayName,m.username,m.userId),m.userId""")
+    return jsonify(members=members, csrfToken=session.get('csrf', ''))
+
+
+@admin_bp.post('/osu/accounts/<user_id>')
+def update_osu_account(user_id):
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or 'profile' not in data:
+        return jsonify(error='請提供 osu! 個人頁面網址或玩家 ID'), 400
+    try:
+        account = set_account(current_app.extensions['sql'], user_id, data['profile'])
+    except OsuAccountError as error:
+        return jsonify(error=str(error)), error.status
+    return jsonify(account=account)
 
 
 @admin_bp.get('/status')

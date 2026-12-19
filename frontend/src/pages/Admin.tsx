@@ -1,7 +1,7 @@
 /** Administration screen authorized by the backend's live Discord role check. */
 import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { ArrowLeft, ArrowRight, Database, ScrollText, ShieldCheck, RefreshCw } from 'lucide-react'
+import { ArrowLeft, ArrowRight, Database, ScrollText, ShieldCheck, RefreshCw, Link2 } from 'lucide-react'
 import './AdminViewer.css'
 import AdminShardGrant from '../components/AdminShardGrant'
 
@@ -75,6 +75,7 @@ export default function Admin() {
       <nav aria-label="管理功能" className="admin-tools">
         <Link to="/admin/database"><Database size={24} aria-hidden="true" /><span>資料庫</span><ArrowRight size={18} aria-hidden="true" /></Link>
         <Link to="/admin/log"><ScrollText size={24} aria-hidden="true" /><span>後端紀錄</span><ArrowRight size={18} aria-hidden="true" /></Link>
+        <Link to="/admin/osu/accounts"><Link2 size={24} aria-hidden="true" /><span>osu! 帳號關聯</span><ArrowRight size={18} aria-hidden="true" /></Link>
       </nav>
       <div className="admin-sync-row"><h2><ShieldCheck size={20} aria-hidden="true" />權限與 Discord 快取</h2>
       <button className="admin-sync-button" disabled={busy} onClick={synchronize}><RefreshCw size={17} aria-hidden="true" className={busy ? 'admin-spinning' : ''} />{busy ? '同步中…' : '同步權限與快取'}</button></div>

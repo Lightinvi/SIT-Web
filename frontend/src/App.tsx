@@ -9,12 +9,14 @@ import type { LoginSession } from './components/Account'
 import Wardogs from './pages/Wardogs'
 import WardogsDatabase from './pages/WardogsDatabase'
 import Home from './pages/Home'
+import Osu from './pages/Osu'
 import DailySpinner from './pages/DailySpinner'
 import Blackjack from './pages/Blackjack'
 import Predictions from './pages/Predictions'
 import Profile from './pages/Profile'
 import Admin from './pages/Admin'
 import AdminViewer from './pages/AdminViewer'
+import AdminOsuAccounts from './pages/AdminOsuAccounts'
 import ShardHistory from './pages/ShardHistory'
 import InvitationDialog from './components/InvitationDialog'
 import { Link, Route, Routes } from 'react-router-dom'
@@ -62,6 +64,7 @@ function App() {
         <Administrators />
 
           </Home>} />
+          <Route path="/osu/*" element={<Osu />} />
           <Route path="/wardogs" element={<Wardogs />} />
           <Route path="/wardogs/database" element={<WardogsDatabase />} />
           <Route path="/wardogs/database/items/:itemId" element={<WardogsDatabase />} />
@@ -73,6 +76,7 @@ function App() {
           <Route path="/admin" element={<Admin />} />
           <Route path="/admin/database" element={<AdminViewer key="database" mode="database" />} />
           <Route path="/admin/log" element={<AdminViewer key="log" mode="log" />} />
+          <Route path="/admin/osu/accounts" element={<AdminOsuAccounts />} />
           <Route path="/star-shards" element={<ShardHistory />} />
           <Route path="*" element={<section className="profile-page"><h1>找不到此頁面</h1><Link to="/">返回首頁</Link></section>} />
         </Routes>

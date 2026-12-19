@@ -31,6 +31,9 @@ export default function Home({ account, children }: { account: LoginSession | nu
       <Link className="home-feature" to="/predictions">
         <img src={shardIcon} alt="" /><span><TrendingUp size={18} />預測系統</span><ArrowUpRight className="home-feature-arrow" size={18} />
       </Link>
+      <Link className="home-feature" to="/osu/rooms">
+        <Disc3 size={64} color="#d95b97" /><span>OSU</span><ArrowUpRight className="home-feature-arrow" size={18} />
+      </Link>
       <Link className="home-feature" to="/wardogs">
         <img src={wardogsImage} alt="" /><span>WARDOGS</span><ArrowUpRight className="home-feature-arrow" size={18} />
       </Link>

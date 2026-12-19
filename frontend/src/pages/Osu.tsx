@@ -1,0 +1,730 @@
+import { useEffect, useId, useRef, useState } from 'react'
+import type { FormEvent, ReactNode } from 'react'
+import Select from 'react-select'
+import { Link, NavLink, Navigate, Route, Routes, useNavigate, useParams } from 'react-router-dom'
+import { ArrowLeft, ListMusic, Users, Trophy, History, RefreshCw, ChevronDown, Link2 } from 'lucide-react'
+import type { OsuAccountLink } from '../api/osuAccounts'
+import './Osu.css'
+
+type Player = { id: number; username: string; mods?: string[] | null }
+type Room = { id: number; name: string; status: string; playlist_id: number | null; players: Player[]; beatmap_id: number | null; synced_at: number | null; random_pending: number; refresh_pending: number }
+type MapEntry = {
+  beatmap_id: number; title: string; stars: number | null; bpm: number | null; cs: number | null
+  ar: number | null; od: number | null; hp: number | null; mode: string | null; total_length: number | null; cover: string | null
+}
+type MemberOption = { userId: string; username: string | null; displayName: string | null }
+type Playlist = {
+  id: number; name: string; maps: MapEntry[]; creator_id: string | null; creator: string | null
+  min_stars: number | null; max_stars: number | null; editors: MemberOption[]; is_owner: boolean; can_edit: boolean; can_delete: boolean
+}
+type Score = { room_id: number; game_id: number; user_id: number; username: string; beatmap_id: number; title: string; played_at: string; score: number; accuracy: number | null; statistics: Record<string, number> }
+type Beatmap = {
+  id: number; title: string | null; artist: string | null; version: string | null; creator: string | null
+  cover: string | null; mode: string | null; stars: number | null; bpm: number | null
+  cs: number | null; ar: number | null; od: number | null; hp: number | null; total_length?: number | null
+}
+type RoomData = { room: Room; scores: Score[]; beatmap: Beatmap | null }
+type Overview = { rooms: Room[]; playlists: Playlist[]; players: { user_id: number; username: string; plays: number }[]; account: OsuAccountLink | null; csrfToken: string; ircConfigured: boolean; apiConfigured: boolean }
+
+type PlaylistPageProps = {
+  data: Overview; busy: boolean; remaining: number; error: string
+  mutate: (path: string, body: object) => Promise<boolean>; clearError: () => void
+}
+
+const REFRESH_INTERVAL = 60_000
+
+const tabs = [
+  { path: 'rooms', label: '房間列表', icon: Users },
+  { path: 'playlists', label: '歌曲清單', icon: ListMusic },
+  { path: 'ranking', label: '排行榜', icon: Trophy },
+  { path: 'records', label: '玩家紀錄', icon: History },
+  { path: 'account', label: '帳號關聯', icon: Link2 },
+]
+
+async function api<T>(path = '', body?: object, token?: string): Promise<T> {
+  const response = await fetch('/api/osu' + path, body ? {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': token || '' },
+    body: JSON.stringify(body),
+  } : undefined)
+  const data = await response.json()
+  if (!response.ok) throw new Error(data.error || '操作失敗')
+  return data as T
+}
+
+const number = (value: number) => value.toLocaleString('zh-TW')
+const mapNumber = (value: number | null | undefined) => value == null ? '—' : Number(value.toFixed(2)).toString()
+const mapDuration = (value: number | null | undefined) => value == null ? '—' : `${Math.floor(value / 60)} 分 ${value % 60} 秒`
+const modeNames: Record<string, string> = { osu: 'osu!', taiko: 'osu!taiko', fruits: 'osu!catch', mania: 'osu!mania' }
+const total = (scores: Score[]) => scores.reduce((sum, score) => sum + score.score, 0)
+const hits = (scores: Score[], legacy: string, modern: string) => scores.reduce((sum, score) => sum + (score.statistics[legacy] ?? score.statistics[modern] ?? 0), 0)
+
+const accuracyText = (value: number | null | undefined) => value == null ? '—' : `${(value * 100).toFixed(2)}%`
+function averageAccuracy(scores: Score[]) {
+  const values = scores.map(score => score.accuracy).filter((value): value is number => value != null && Number.isFinite(value))
+  return values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : null
+}
+
+function ScoreTable({ scores, grouped = false }: { scores: Score[]; grouped?: boolean }) {
+  return <div className="osu-table"><table><thead><tr>{!grouped && <th>歌曲</th>}<th>玩家</th><th>分數</th><th>準確率</th><th>300</th><th>100</th><th>50</th><th>Miss</th>{!grouped && <th>時間</th>}</tr></thead><tbody>
+    {scores.map(score => <tr key={`${score.room_id}-${score.game_id}-${score.user_id}`}>
+      {!grouped && <td><a href={`https://osu.ppy.sh/beatmaps/${score.beatmap_id}`} target="_blank" rel="noreferrer">{score.title}</a></td>}
+      <td>{score.username}</td><td>{number(score.score)}</td><td>{accuracyText(score.accuracy)}</td>
+      {[['count_300', 'great'], ['count_100', 'ok'], ['count_50', 'meh'], ['count_miss', 'miss']].map(([legacy, modern]) => <td key={legacy}>{score.statistics[legacy] ?? score.statistics[modern] ?? '—'}</td>)}
+      {!grouped && <td>{new Date(score.played_at).toLocaleString('zh-TW')}</td>}
+    </tr>)}
+  </tbody></table>{!scores.length && <p>暫無遊玩紀錄</p>}</div>
+}
+
+function RoomHistory({ scores }: { scores: Score[] }) {
+  const games = new Map<number, Score[]>()
+  for (const score of scores) {
+    const game = games.get(score.game_id)
+    if (game) game.push(score)
+    else games.set(score.game_id, [score])
+  }
+  if (!games.size) return <p>暫無遊玩紀錄</p>
+  return <div className="osu-game-history">
+    {Array.from(games, ([gameId, players]) => {
+      const song = players[0]
+      return <details className="osu-game" key={gameId}>
+        <summary><div><strong>{song.title}</strong><span>{new Date(song.played_at).toLocaleString('zh-TW')} · {players.length} 位玩家</span></div><ChevronDown size={18} aria-hidden="true" /></summary>
+        <div className="osu-game-content">
+          <a href={`https://osu.ppy.sh/beatmaps/${song.beatmap_id}`} target="_blank" rel="noreferrer">查看圖譜</a>
+          <ScoreTable scores={[...players].sort((a, b) => b.score - a.score)} grouped />
+        </div>
+      </details>
+    })}
+  </div>
+}
+
+function CurrentBeatmap({ beatmap, id }: { beatmap: Beatmap | null; id: number | null }) {
+  if (!id) return <p>尚無歌曲資料</p>
+  const url = `https://osu.ppy.sh/beatmaps/${id}`
+  if (!beatmap) return <p><a href={url} target="_blank" rel="noreferrer">圖譜 #{id}</a></p>
+  const stats = [['BPM', beatmap.bpm], ['CS', beatmap.cs], ['AR', beatmap.ar], ['OD', beatmap.od], ['HP', beatmap.hp]] as const
+  const duration = beatmap.total_length
+  return <article className="osu-beatmap-card">
+    {beatmap.cover && <a className="osu-beatmap-cover" href={url} target="_blank" rel="noreferrer"><img src={beatmap.cover} alt={beatmap.title || '圖譜封面'} /></a>}
+    <div className="osu-beatmap-content">
+      <div className="osu-beatmap-header"><a className="osu-beatmap-title" href={url} target="_blank" rel="noreferrer">{beatmap.title || `圖譜 #${id}`}</a>{duration != null && <time className="osu-beatmap-length" dateTime={`PT${duration}S`}>{mapDuration(duration)}</time>}</div>
+      <p>{beatmap.artist}{beatmap.creator && <> · 譜師 {beatmap.creator}</>}</p>
+      <div className="osu-beatmap-difficulty"><span>{beatmap.version || '—'}</span>{beatmap.mode && <span>{modeNames[beatmap.mode] || beatmap.mode}</span>}<strong>★ {mapNumber(beatmap.stars)}</strong></div>
+      <dl className="osu-beatmap-stats">{stats.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{mapNumber(value)}</dd></div>)}</dl>
+    </div>
+  </article>
+}
+
+function OsuDialog({ title, busy, onClose, children }: { title: string; busy: boolean; onClose: () => void; children: ReactNode }) {
+  const dialog = useRef<HTMLDialogElement>(null)
+  const titleId = useId()
+  useEffect(() => {
+    const element = dialog.current!
+    element.showModal()
+    return () => element.close()
+  }, [])
+  return <dialog ref={dialog} className="osu-dialog" aria-labelledby={titleId}
+    onCancel={event => { event.preventDefault(); if (!busy) onClose() }}>
+    <h2 id={titleId}>{title}</h2>
+    {children}
+  </dialog>
+}
+
+function RoomDetail({ data, mutate, busy, revision, remaining, operationError, clearError }: { data: Overview; mutate: (path: string, body: object) => Promise<boolean>; busy: boolean; revision: number; remaining: number; operationError: string; clearError: () => void }) {
+  const { id } = useParams()
+  const navigate = useNavigate()
+  const [detail, setDetail] = useState<RoomData | null>(null)
+  const [stopOpen, setStopOpen] = useState(false)
+  const [error, setError] = useState('')
+  useEffect(() => {
+    let active = true
+    async function refresh() {
+      try { const value = await api<RoomData>('/rooms/' + id); if (active) { setDetail(value); setError('') } }
+      catch (e) { if (active) setError(String(e)) }
+    }
+    void refresh()
+    return () => { active = false }
+  }, [id, revision])
+  if (!detail || detail.room.id !== Number(id)) return <p>{error || '載入房間中…'}</p>
+  const { room, scores } = detail
+  const listedRoom = data.rooms.find(item => item.id === room.id)
+  const playlist = data.playlists.find(item => item.id === (listedRoom ? listedRoom.playlist_id : room.playlist_id))
+  return <>
+    <div className="osu-heading"><div><h2>{room.name}</h2><p>#{room.id} · {room.status}</p></div><div className="osu-actions">
+      <button disabled={busy || !playlist?.maps.length} onClick={() => void mutate(`/rooms/${id}/random`, {})}>隨機選歌</button>
+      <button disabled={busy} aria-haspopup="dialog" onClick={() => { clearError(); setStopOpen(true) }}>停止監聽</button>
+      <button disabled={busy} onClick={() => void mutate(`/rooms/${id}/refresh`, {})}><RefreshCw size={16} />刷新({remaining})</button>
+    </div></div>
+    {stopOpen && <OsuDialog title="停止監聽" busy={busy} onClose={() => setStopOpen(false)}>
+      <p>確定要停止監聽「{room.name}」（#{room.id}）嗎？</p>
+      {operationError && <p className="osu-error" role="alert">{operationError}</p>}
+      <div className="osu-dialog-actions">
+        <button type="button" className="osu-secondary-button" disabled={busy} autoFocus onClick={() => setStopOpen(false)}>取消</button>
+        <button type="button" className="osu-danger-button" disabled={busy} onClick={async () => {
+          if (await mutate(`/rooms/${id}/stop`, {})) { setStopOpen(false); navigate('/osu/rooms') }
+        }}>確認停止</button>
+      </div>
+    </OsuDialog>}
+    <h3>目前歌曲</h3><CurrentBeatmap beatmap={detail.beatmap} id={room.beatmap_id} />
+    <div className="osu-form"><label>房間歌曲清單<select disabled={busy || !listedRoom} value={playlist?.id ?? ''} onChange={event => void mutate(`/rooms/${id}/playlist`, { playlist_id: event.target.value ? Number(event.target.value) : null })}><option value="">不指定</option>{data.playlists.map(item => <option key={item.id} value={item.id}>{item.name}（{item.maps.length} 首）</option>)}</select></label>
+      {playlist && <Link className="osu-room-playlist-link" to={`/osu/playlists/${playlist.id}`}>查看歌曲清單</Link>}
+    </div>
+    {error && <p role="alert">{error}</p>}
+    <h3>目前玩家（{room.players.length}）</h3>
+    <div className="osu-table"><table><thead><tr><th>玩家</th><th>Mods</th><th>累積分數</th><th>平均準確度</th></tr></thead><tbody>
+      {room.players.map(player => {
+        const own = scores.filter(score => score.user_id === player.id)
+        return <tr key={player.id}><td><Link to={`/osu/records/${player.id}`}>{player.username}</Link></td><td>{player.mods?.length ? <div className="osu-mods">{player.mods.filter(mod => mod.toUpperCase() !== 'NM').map(mod => <span key={mod}>{mod}</span>)}</div> : null}</td><td>{number(total(own))}</td><td>{accuracyText(averageAccuracy(own))}</td></tr>
+      })}
+    </tbody></table>{!room.players.length && <p>目前沒有玩家資料</p>}</div>
+    <h3>房間遊玩紀錄</h3><RoomHistory scores={scores} />
+  </>
+}
+
+function starRangeText(playlist: Playlist) {
+  const { min_stars: min, max_stars: max } = playlist
+  if (min == null && max == null) return '未設定'
+  if (min == null) return `≤ ${max}★`
+  if (max == null) return `≥ ${min}★`
+  return `${min}★ ~ ${max}★`
+}
+
+function memberLabel(member: MemberOption) {
+  const name = member.displayName || member.username || member.userId
+  return member.username && member.username !== name ? `${name} · ${member.username}` : name
+}
+
+function PlaylistDialog({ playlist, busy, error, mutate, onClose }: {
+  playlist?: Playlist; busy: boolean; error: string; mutate: PlaylistPageProps['mutate']; onClose: () => void
+}) {
+  const [name, setName] = useState(playlist?.name ?? '')
+  const [min, setMin] = useState(playlist?.min_stars?.toString() ?? '')
+  const [max, setMax] = useState(playlist?.max_stars?.toString() ?? '')
+  const [editors, setEditors] = useState<MemberOption[]>(playlist?.editors ?? [])
+  const [query, setQuery] = useState('')
+  const [options, setOptions] = useState<MemberOption[]>([])
+  const [loading, setLoading] = useState(false)
+  const [memberError, setMemberError] = useState('')
+  const editorInputId = useId()
+  const canManageEditors = !playlist || playlist.is_owner
+  const invalidRange = min !== '' && max !== '' && Number(min) > Number(max)
+
+  useEffect(() => {
+    if (!canManageEditors) return
+    let active = true
+    const timer = window.setTimeout(async () => {
+      setLoading(true)
+      setMemberError('')
+      try {
+        const result = await api<{ members: MemberOption[] }>(`/members?q=${encodeURIComponent(query)}`)
+        if (active) setOptions(result.members)
+      } catch {
+        if (active) setMemberError('無法載入成員')
+      } finally {
+        if (active) setLoading(false)
+      }
+    }, 200)
+    return () => { active = false; clearTimeout(timer) }
+  }, [query, canManageEditors])
+
+  async function submit(event: FormEvent) {
+    event.preventDefault()
+    if (invalidRange) return
+    const body = {
+      name, min_stars: min === '' ? null : Number(min), max_stars: max === '' ? null : Number(max),
+      ...(canManageEditors ? { editor_ids: editors.map(member => member.userId) } : {}),
+    }
+    if (await mutate(playlist ? `/playlists/${playlist.id}` : '/playlists', body)) onClose()
+  }
+
+  return <OsuDialog title={playlist ? '編輯清單' : '新增清單'} busy={busy} onClose={onClose}>
+    <form className="osu-dialog-form" onSubmit={submit}>
+      <label>清單名稱<input required autoFocus disabled={busy} maxLength={100} value={name} onChange={event => setName(event.target.value)} /></label>
+      <div className="osu-star-range">
+        <label>最低星數（選填）<input type="number" min="0" step="any" disabled={busy} value={min} onChange={event => setMin(event.target.value)} /></label>
+        <label>最高星數（選填）<input type="number" min="0" step="any" disabled={busy} value={max} onChange={event => setMax(event.target.value)} /></label>
+      </div>
+      {invalidRange && <p role="alert">最低星數不可大於最高星數</p>}
+      {canManageEditors && <div>
+        <label htmlFor={editorInputId}>可編輯者（選填）</label>
+        <Select<MemberOption, true> inputId={editorInputId} instanceId={editorInputId}
+          className="osu-member-select" classNamePrefix="osu-member"
+          isMulti isSearchable isClearable isDisabled={busy} isLoading={loading}
+          options={options} value={editors} getOptionValue={member => member.userId} getOptionLabel={memberLabel}
+          inputValue={query} onInputChange={value => setQuery(value)} onChange={value => setEditors([...value])}
+          filterOption={null} placeholder="搜尋並選擇成員" noOptionsMessage={() => memberError || '沒有符合的成員'}
+          loadingMessage={() => '載入成員中…'} menuPlacement="auto" maxMenuHeight={180}
+          closeMenuOnSelect={false} />
+        {memberError && <p role="alert">{memberError}</p>}
+      </div>}
+      {error && <p className="osu-error" role="alert">{error}</p>}
+      <div className="osu-dialog-actions">
+        <button type="button" className="osu-secondary-button" disabled={busy} onClick={onClose}>取消</button>
+        <button type="submit" disabled={busy || invalidRange}>{playlist ? '儲存' : '新增清單'}</button>
+      </div>
+    </form>
+  </OsuDialog>
+}
+
+function PlaylistFilters({ query, min, max, placeholder, setQuery, setMin, setMax }: {
+  query: string; min: string; max: string; placeholder: string
+  setQuery: (value: string) => void; setMin: (value: string) => void; setMax: (value: string) => void
+}) {
+  return <div className="osu-form osu-playlist-filters">
+    <label>搜尋<input value={query} onChange={event => setQuery(event.target.value)} placeholder={placeholder} /></label>
+    <div className="osu-star-range">
+      <label>最低星數<input type="number" min="0" step="any" value={min} onChange={event => setMin(event.target.value)} placeholder="不限" /></label>
+      <label>最高星數<input type="number" min="0" step="any" value={max} onChange={event => setMax(event.target.value)} placeholder="不限" /></label>
+    </div>
+  </div>
+}
+
+function PlaylistList({ data, busy, remaining, error, mutate, clearError }: PlaylistPageProps) {
+  const [dialogOpen, setDialogOpen] = useState(false)
+  const [query, setQuery] = useState('')
+  const [min, setMin] = useState('')
+  const [max, setMax] = useState('')
+  const keyword = query.trim().toLocaleLowerCase()
+  const lower = min === '' ? 0 : Number(min)
+  const upper = max === '' ? Infinity : Number(max)
+  const filtered = data.playlists.filter(playlist => {
+    if (lower > upper || lower < 0 || upper < 0) return false
+    const nameMatches = !keyword || playlist.name.toLocaleLowerCase().includes(keyword)
+    const matchingMaps = playlist.maps.filter(map => !keyword || map.title.toLocaleLowerCase().includes(keyword))
+    if (min === '' && max === '') return nameMatches || matchingMaps.length > 0
+    const rangeMatches = (playlist.min_stars != null || playlist.max_stars != null)
+      && (playlist.min_stars ?? 0) <= upper && (playlist.max_stars ?? Infinity) >= lower
+    const mapMatches = (map: MapEntry) => map.stars != null && map.stars >= lower && map.stars <= upper
+    return nameMatches ? rangeMatches || playlist.maps.some(mapMatches) : matchingMaps.some(mapMatches)
+  })
+  return <>
+    <div className="osu-heading"><h2>歌曲清單</h2><div className="osu-actions">
+      <button disabled={busy} aria-haspopup="dialog" onClick={() => { clearError(); setDialogOpen(true) }}>新增清單</button>
+      <button disabled={busy} onClick={() => void mutate('/playlists/refresh', {})}><RefreshCw size={16} />刷新({remaining})</button>
+    </div></div>
+    <PlaylistFilters query={query} min={min} max={max} placeholder="清單名稱或圖譜名稱" setQuery={setQuery} setMin={setMin} setMax={setMax} />
+    {lower > upper && <p role="alert">最低星數不可大於最高星數</p>}
+    <div className="osu-list">
+      {filtered.map(playlist => <Link className="osu-list-card osu-playlist-card" key={playlist.id} to={`/osu/playlists/${playlist.id}`}>
+        <div className="osu-playlist-card-title"><strong>{playlist.name}</strong><span>創建者 {playlist.creator || '未記錄'}</span></div>
+        <div className="osu-playlist-card-range"><span>星數範圍</span><strong>{starRangeText(playlist)}</strong></div>
+      </Link>)}
+    </div>
+    {!filtered.length && <p>{data.playlists.length ? '沒有符合的歌曲清單' : '目前沒有歌曲清單'}</p>}
+    {dialogOpen && <PlaylistDialog busy={busy} error={error} mutate={mutate} onClose={() => setDialogOpen(false)} />}
+  </>
+}
+
+function PlaylistDetail({ data, busy, remaining, error, mutate, clearError }: PlaylistPageProps) {
+  const { id } = useParams()
+  const navigate = useNavigate()
+  const [dialogOpen, setDialogOpen] = useState(false)
+  const [deleteOpen, setDeleteOpen] = useState(false)
+  const [addMapOpen, setAddMapOpen] = useState(false)
+  const [removeMap, setRemoveMap] = useState<MapEntry | null>(null)
+  const [beatmap, setBeatmap] = useState('')
+  const [query, setQuery] = useState('')
+  const [min, setMin] = useState('')
+  const [max, setMax] = useState('')
+  const playlist = data.playlists.find(item => item.id === Number(id))
+  if (!playlist) return <h2>找不到歌曲清單</h2>
+  const keyword = query.trim().toLocaleLowerCase()
+  const lower = min === '' ? 0 : Number(min)
+  const upper = max === '' ? Infinity : Number(max)
+  const filteringStars = min !== '' || max !== ''
+  const filtered = playlist.maps.filter(map => {
+    if (lower > upper || lower < 0 || upper < 0) return false
+    return map.title.toLocaleLowerCase().includes(keyword)
+      && (!filteringStars || (map.stars != null && map.stars >= lower && map.stars <= upper))
+  })
+  return <>
+    <div className="osu-heading"><h2>{playlist.name}</h2><div className="osu-actions">
+      {playlist.can_edit && <button disabled={busy} aria-haspopup="dialog" onClick={() => { clearError(); setBeatmap(''); setAddMapOpen(true) }}>新增歌曲</button>}
+      {playlist.can_edit && <button disabled={busy} aria-haspopup="dialog" onClick={() => { clearError(); setDialogOpen(true) }}>編輯清單</button>}
+      {playlist.can_delete && <button className="osu-danger-button" disabled={busy} aria-haspopup="dialog" onClick={() => { clearError(); setDeleteOpen(true) }}>刪除清單</button>}
+      <button disabled={busy} onClick={() => void mutate('/playlists/refresh', {})}><RefreshCw size={16} />刷新({remaining})</button>
+    </div></div>
+    <dl className="osu-playlist-info">
+      <div><dt>星數範圍</dt><dd>{starRangeText(playlist)}</dd></div>
+      <div><dt>創建者</dt><dd>{playlist.creator || '未記錄'}</dd></div>
+      <div><dt>可編輯者</dt><dd>{playlist.editors.length ? playlist.editors.map(memberLabel).join('、') : '無'}</dd></div>
+    </dl>
+    <h3>歌曲（{filtered.length === playlist.maps.length ? playlist.maps.length : `${filtered.length} / ${playlist.maps.length}`} 首）</h3>
+    <PlaylistFilters query={query} min={min} max={max} placeholder="搜尋圖譜名稱" setQuery={setQuery} setMin={setMin} setMax={setMax} />
+    {lower > upper && <p role="alert">最低星數不可大於最高星數</p>}
+    <div className="osu-table"><table><thead><tr><th>圖譜名稱</th><th>模式</th><th>星數</th><th>長度</th><th>BPM</th><th>CS</th><th>AR</th><th>OD</th><th>HP</th>{playlist.can_edit && <th>操作</th>}</tr></thead><tbody>
+      {filtered.map(map => <tr key={map.beatmap_id}>
+        <td><a className="osu-playlist-map" href={`https://osu.ppy.sh/beatmaps/${map.beatmap_id}`} target="_blank" rel="noreferrer">
+          {map.cover && <img src={map.cover} alt="" loading="lazy" />}{map.title}
+        </a></td>
+        <td>{map.mode ? modeNames[map.mode] || map.mode : '—'}</td>
+        <td>{map.stars == null ? '—' : `${mapNumber(map.stars)}★`}</td>
+        <td>{mapDuration(map.total_length)}</td>
+        {[map.bpm, map.cs, map.ar, map.od, map.hp].map((value, index) => <td key={index}>{mapNumber(value)}</td>)}
+        {playlist.can_edit && <td><button type="button" className="osu-secondary-button" disabled={busy} aria-haspopup="dialog" onClick={() => { clearError(); setRemoveMap(map) }}>移除</button></td>}
+      </tr>)}
+    </tbody></table>{!filtered.length && <p>{playlist.maps.length ? '沒有符合的圖譜' : '清單目前沒有歌曲'}</p>}</div>
+    {dialogOpen && playlist.can_edit && <PlaylistDialog playlist={playlist} busy={busy} error={error} mutate={mutate} onClose={() => setDialogOpen(false)} />}
+    {addMapOpen && playlist.can_edit && <OsuDialog title="新增歌曲" busy={busy} onClose={() => setAddMapOpen(false)}>
+      <form className="osu-dialog-form" onSubmit={async event => {
+        event.preventDefault()
+        if (await mutate(`/playlists/${playlist.id}/maps`, { beatmap: beatmap.trim() })) {
+          setBeatmap('')
+          setAddMapOpen(false)
+        }
+      }}>
+        <label>圖譜連結或難度 ID<input required autoFocus disabled={busy} value={beatmap} onChange={event => setBeatmap(event.target.value)} placeholder="https://osu.ppy.sh/beatmaps/123" /></label>
+        {error && <p className="osu-error" role="alert">{error}</p>}
+        <div className="osu-dialog-actions">
+          <button type="button" className="osu-secondary-button" disabled={busy} onClick={() => setAddMapOpen(false)}>取消</button>
+          <button type="submit" disabled={busy || !beatmap.trim()}>新增歌曲</button>
+        </div>
+      </form>
+    </OsuDialog>}
+    {removeMap && playlist.can_edit && <OsuDialog title="移除歌曲" busy={busy} onClose={() => setRemoveMap(null)}>
+      <p>確定從「{playlist.name}」移除「{removeMap.title}」嗎？</p>
+      {error && <p className="osu-error" role="alert">{error}</p>}
+      <div className="osu-dialog-actions">
+        <button type="button" className="osu-secondary-button" disabled={busy} autoFocus onClick={() => setRemoveMap(null)}>取消</button>
+        <button type="button" className="osu-danger-button" disabled={busy} onClick={async () => {
+          if (await mutate(`/playlists/${playlist.id}/maps/${removeMap.beatmap_id}/remove`, {})) setRemoveMap(null)
+        }}>確認移除</button>
+      </div>
+    </OsuDialog>}
+    {deleteOpen && playlist.can_delete && <OsuDialog title="刪除清單" busy={busy} onClose={() => setDeleteOpen(false)}>
+      <p>確定刪除「{playlist.name}」及其中 {playlist.maps.length} 首歌曲嗎？</p>
+      <p>使用此清單的房間將取消指定歌曲清單。</p>
+      {error && <p className="osu-error" role="alert">{error}</p>}
+      <div className="osu-dialog-actions">
+        <button type="button" className="osu-secondary-button" disabled={busy} autoFocus onClick={() => setDeleteOpen(false)}>取消</button>
+        <button type="button" className="osu-danger-button" disabled={busy} onClick={async () => {
+          if (await mutate(`/playlists/${playlist.id}/delete`, {})) {
+            setDeleteOpen(false)
+            navigate('/osu/playlists')
+          }
+        }}>確認刪除</button>
+      </div>
+    </OsuDialog>}
+  </>
+}
+
+function AccountLink({ data, busy, mutate, error }: { data: Overview; busy: boolean; mutate: PlaylistPageProps['mutate']; error: string }) {
+  const [profile, setProfile] = useState('')
+  const account = data.account
+  const [confirmUnlink, setConfirmUnlink] = useState(false)
+  return <>
+    <h2>帳號關聯</h2>
+    <div className="osu-panel osu-account-panel">
+      {account ? <div className="osu-account-profile">
+        {account.avatar_url && <img src={account.avatar_url} alt="" />}
+        <div><a href={`https://osu.ppy.sh/users/${account.osu_user_id}`} target="_blank" rel="noreferrer"><strong>{account.osu_username}</strong></a>
+          <p>osu! ID {account.osu_user_id}</p>
+          <Link to={`/osu/records/${account.osu_user_id}`}>查看玩家紀錄</Link>
+        </div>
+      </div> : <p>尚未關聯 osu! 帳號</p>}
+      <form className="osu-form" onSubmit={async event => {
+        event.preventDefault()
+        if (await mutate('/account', { profile: profile.trim() })) setProfile('')
+      }}>
+        <label>osu! 個人頁面網址或玩家 ID<input required disabled={busy} value={profile} onChange={event => setProfile(event.target.value)} placeholder="https://osu.ppy.sh/users/123456" /></label>
+        <button disabled={busy || !profile.trim()}>{account ? '更新關聯' : '建立關聯'}</button>
+        {account && <button type="button" className="osu-secondary-button" disabled={busy} onClick={() => setConfirmUnlink(true)}>解除關聯</button>}
+      </form>
+    </div>
+    {confirmUnlink && account && <OsuDialog title="解除帳號關聯" busy={busy} onClose={() => setConfirmUnlink(false)}>
+      <p>確定解除與 {account.osu_username} 的關聯嗎？</p>
+      {error && <p className="osu-error" role="alert">{error}</p>}
+      <div className="osu-dialog-actions">
+        <button className="osu-secondary-button" type="button" disabled={busy} onClick={() => setConfirmUnlink(false)}>取消</button>
+        <button className="osu-danger-button" type="button" disabled={busy} onClick={async () => {
+          if (await mutate('/account', { profile: null })) setConfirmUnlink(false)
+        }}>確認解除</button>
+      </div>
+    </OsuDialog>}
+  </>
+}
+
+type RankedPlayer = {
+  user_id: number; username: string; total_score: number; average_accuracy: number | null; plays: number; accuracy_plays: number
+}
+type RankedMap = { beatmap_id: number; title: string; stars: number | null }
+type RankedPlay = { user_id: number; username: string; score: number; accuracy: number | null }
+type RankingData = { players: RankedPlayer[]; maps: RankedMap[] }
+type MapRankingData = { scores: RankedPlay[]; accuracies: RankedPlay[] }
+type RankingRow = { user_id: number; username: string; value: number; detail: string }
+
+function RankingTable({ title, valueLabel, detailLabel, rows, format }: {
+  title: string; valueLabel: string; detailLabel: string; rows: RankingRow[]; format: (value: number) => string
+}) {
+  let rank = 0
+  return <section className="osu-ranking-panel">
+    <h3>{title}</h3>
+    <div className="osu-table osu-ranking-table" tabIndex={rows.length > 5 ? 0 : undefined} aria-label={title}><table><thead><tr><th>排名</th><th>玩家</th><th>{valueLabel}</th><th>{detailLabel}</th></tr></thead><tbody>
+      {rows.map((row, index) => {
+        if (index === 0 || row.value !== rows[index - 1].value) rank = index + 1
+        return <tr key={row.user_id}><td>{rank}</td><td><Link to={`/osu/records/${row.user_id}`}>{row.username}</Link></td><td><strong>{format(row.value)}</strong></td><td>{row.detail}</td></tr>
+      })}
+    </tbody></table>{!rows.length && <p>暫無排行紀錄</p>}</div>
+  </section>
+}
+
+function Rankings({ revision, remaining, busy, refresh }: {
+  revision: number; remaining: number; busy: boolean; refresh: () => Promise<boolean>
+}) {
+  const [data, setData] = useState<RankingData | null>(null)
+  const [mapId, setMapId] = useState<number | null>(null)
+  const [mapQuery, setMapQuery] = useState('')
+  const [mapData, setMapData] = useState<{ id: number; result: MapRankingData } | null>(null)
+  const [error, setError] = useState('')
+  const [mapError, setMapError] = useState('')
+  const mapInputId = useId()
+  useEffect(() => {
+    let active = true
+    api<RankingData>('/rankings').then(result => {
+      if (!active) return
+      setData(result)
+      setError('')
+      setMapId(previous => result.maps.some(map => map.beatmap_id === previous) ? previous : result.maps[0]?.beatmap_id ?? null)
+    }).catch(cause => { if (active) setError(String(cause)) })
+    return () => { active = false }
+  }, [revision])
+  useEffect(() => {
+    let active = true
+    setMapError('')
+    if (mapId != null) api<MapRankingData>(`/rankings/maps/${mapId}`).then(result => {
+      if (active) setMapData({ id: mapId, result })
+    }).catch(cause => { if (active) setMapError(String(cause)) })
+    return () => { active = false }
+  }, [mapId, revision])
+
+  const players = data?.players ?? []
+  const maps = data?.maps ?? []
+  const selectedMap = maps.find(map => map.beatmap_id === mapId)
+  const mapResult = mapData?.id === mapId ? mapData.result : null
+  const totalRows = players.map(player => ({ user_id: player.user_id, username: player.username, value: player.total_score, detail: number(player.plays) }))
+  const averageRows = players.filter(player => player.average_accuracy != null).map(player => ({
+    user_id: player.user_id, username: player.username, value: player.average_accuracy!, detail: number(player.accuracy_plays),
+  })).sort((a, b) => b.value - a.value || a.user_id - b.user_id)
+  const scoreRows = (mapResult?.scores ?? []).map(play => ({ user_id: play.user_id, username: play.username, value: play.score, detail: accuracyText(play.accuracy) }))
+  const accuracyRows = (mapResult?.accuracies ?? []).filter(play => play.accuracy != null).map(play => ({
+    user_id: play.user_id, username: play.username, value: play.accuracy!, detail: number(play.score),
+  }))
+
+  return <>
+    <div className="osu-heading"><h2>排行榜</h2><button disabled={busy} onClick={() => void refresh()}><RefreshCw size={16} />刷新({remaining})</button></div>
+    {error && <p className="osu-error" role="alert">{error}</p>}
+    {!data && !error && <p>載入排行榜中…</p>}
+    {data && <>
+      <h3>玩家排行</h3>
+      <div className="osu-ranking-grid">
+        <RankingTable title="總分數排行" valueLabel="累積分數" detailLabel="遊玩場次" rows={totalRows} format={number} />
+        <RankingTable title="平均準確度排行" valueLabel="平均準確度" detailLabel="紀錄場次" rows={averageRows} format={accuracyText} />
+      </div>
+      <h3>圖譜排行</h3>
+      <div className="osu-ranking-map-picker">
+        <label htmlFor={mapInputId}>選擇圖譜</label>
+        <Select<RankedMap> inputId={mapInputId} instanceId={mapInputId} className="osu-member-select" classNamePrefix="osu-member"
+          options={maps} value={selectedMap ?? null} inputValue={mapQuery}
+          onInputChange={(value, meta) => { if (meta.action === 'input-change' || meta.action === 'menu-close') setMapQuery(value) }}
+          onChange={map => { setMapId(map?.beatmap_id ?? null); setMapQuery('') }}
+          getOptionValue={map => String(map.beatmap_id)} getOptionLabel={map => `${map.title}${map.stars == null ? '' : ` · ${mapNumber(map.stars)}★`}`}
+          filterOption={(option, input) => {
+            const searchable = `${option.data.title} ${option.data.beatmap_id}`.toLocaleLowerCase()
+            return input.trim().toLocaleLowerCase().split(/\s+/).every(keyword => searchable.includes(keyword))
+          }}
+          placeholder="輸入圖譜名稱或 ID" noOptionsMessage={() => '沒有符合的圖譜'} isSearchable openMenuOnFocus openMenuOnClick />
+      </div>
+      {selectedMap && <p><a href={`https://osu.ppy.sh/beatmaps/${selectedMap.beatmap_id}`} target="_blank" rel="noreferrer">查看圖譜</a></p>}
+      {mapError && <p className="osu-error" role="alert">{mapError}</p>}
+      {selectedMap && !mapResult && !mapError && <p>載入圖譜排行中…</p>}
+      {mapResult && <div className="osu-ranking-grid">
+        <RankingTable title="最高分數排行" valueLabel="分數" detailLabel="準確率" rows={scoreRows} format={number} />
+        <RankingTable title="最高準確度排行" valueLabel="準確率" detailLabel="分數" rows={accuracyRows} format={accuracyText} />
+      </div>}
+      {!maps.length && <p>暫無圖譜遊玩紀錄</p>}
+    </>}
+  </>
+}
+
+function Records({ data }: { data: Overview }) {
+  const { id } = useParams()
+  const navigate = useNavigate()
+  const linkedId = data.account?.osu_user_id
+  const selectedId = id || (linkedId == null ? '' : String(linkedId))
+  const players = linkedId != null && !data.players.some(player => player.user_id === linkedId)
+    ? [{ user_id: linkedId, username: data.account!.osu_username, plays: 0 }, ...data.players] : data.players
+  const [scores, setScores] = useState<Score[]>([])
+  const [error, setError] = useState('')
+  useEffect(() => {
+    let active = true
+    setScores([]); setError('')
+    if (selectedId) api<{ scores: Score[] }>('/players/' + selectedId).then(result => { if (active) setScores(result.scores) }).catch(e => { if (active) setError(String(e)) })
+    return () => { active = false }
+  }, [selectedId])
+  const stats = [
+    ['遊玩次數', number(scores.length)],
+    ['累積分數', number(total(scores))],
+    ['平均準確度', accuracyText(averageAccuracy(scores))],
+    ['300', number(hits(scores, 'count_300', 'great'))],
+    ['100', number(hits(scores, 'count_100', 'ok'))],
+    ['50', number(hits(scores, 'count_50', 'meh'))],
+    ['Miss', number(hits(scores, 'count_miss', 'miss'))],
+  ]
+  return <><h2>玩家紀錄</h2><label>選擇玩家<select value={selectedId} onChange={e => navigate('/osu/records/' + e.target.value)}>{linkedId == null && <option value="">請選擇</option>}{players.map(player => <option value={player.user_id} key={player.user_id}>{player.username}</option>)}</select></label>
+    {error && <p role="alert">{error}</p>}
+    {selectedId && <><div className="osu-stats">{stats.map(([label, value]) => <div key={label}><span>{label}</span><strong>{value}</strong></div>)}</div><h3>近期遊玩圖譜與歷史成績</h3><ScoreTable scores={scores} /></>}
+  </>
+}
+
+export default function Osu() {
+  const [data, setData] = useState<Overview | null>(null)
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [revision, setRevision] = useState(0)
+  const [nextRefreshAt, setNextRefreshAt] = useState(0)
+  const [pendingSync, setPendingSync] = useState<{ roomId: number | null; random: boolean; expires: number } | null>(null)
+  const [now, setNow] = useState(Date.now)
+  const remaining = nextRefreshAt ? Math.max(0, Math.ceil((nextRefreshAt - now) / 1000)) : 60
+  const [roomDialogOpen, setRoomDialogOpen] = useState(false)
+  const [roomId, setRoomId] = useState('')
+  const [roomName, setRoomName] = useState('')
+  const [playlistId, setPlaylistId] = useState('')
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 250)
+    return () => clearInterval(timer)
+  }, [])
+  useEffect(() => {
+    if (busy) return
+    let active = true
+    async function refresh() {
+      try {
+        const result = await api<Overview>()
+        if (active) {
+          setData(result)
+          setRevision(value => value + 1)
+          setError('')
+        }
+      } catch (e) {
+        if (active) setError(String(e))
+      } finally {
+        if (active) {
+          const refreshedAt = Date.now()
+          setNow(refreshedAt)
+          setNextRefreshAt(refreshedAt + REFRESH_INTERVAL)
+        }
+      }
+    }
+    const timer = window.setTimeout(refresh, Math.max(0, nextRefreshAt - Date.now()))
+    return () => { active = false; clearTimeout(timer) }
+  }, [nextRefreshAt, busy])
+  useEffect(() => {
+    if (!pendingSync || busy) return
+    let active = true
+    let timer: number
+    async function check() {
+      try {
+        const overview = await api<Overview>()
+        if (!active || !pendingSync) return
+        const pending = overview.rooms.some(room =>
+          (pendingSync.roomId === null || room.id === pendingSync.roomId) &&
+          (room.refresh_pending || (pendingSync.random && room.random_pending)))
+        setData(overview)
+        if (!pending || Date.now() >= pendingSync.expires) {
+          setRevision(value => value + 1)
+          const refreshedAt = Date.now()
+          setNow(refreshedAt)
+          setNextRefreshAt(refreshedAt + REFRESH_INTERVAL)
+          setPendingSync(null)
+          return
+        }
+      } catch (e) {
+        if (!active || !pendingSync) return
+        if (Date.now() >= pendingSync.expires) {
+          setError(String(e))
+          setPendingSync(null)
+          return
+        }
+      }
+      timer = window.setTimeout(check, 1000)
+    }
+    timer = window.setTimeout(check, 1000)
+    return () => { active = false; clearTimeout(timer) }
+  }, [pendingSync, busy])
+  async function mutate(path: string, body?: object) {
+    if (!data || busy) return false
+    setBusy(true); setError('')
+    try {
+      if (body !== undefined) await api(path, body, data.csrfToken)
+      let overview = await api<Overview>()
+      const random = path.endsWith('/random')
+      if (random || (path.startsWith('/rooms') && path.endsWith('/refresh'))) {
+        const targetRoom = path.match(/^\/rooms\/(\d+)\/(?:random|refresh)$/)?.[1]
+        const pending = (value: Overview) => value.rooms.some(room =>
+          (!targetRoom || room.id === Number(targetRoom)) && (room.refresh_pending || (random && room.random_pending)))
+        // Read the local snapshot until Bancho's settings response is stored.
+        // No additional osu! requests are issued while waiting.
+        for (let attempt = 0; attempt < 4 && pending(overview); attempt++) {
+          await new Promise(resolve => window.setTimeout(resolve, 500))
+          overview = await api<Overview>()
+        }
+        setPendingSync(pending(overview) ? {
+          roomId: targetRoom ? Number(targetRoom) : null, random, expires: Date.now() + 30_000,
+        } : null)
+      }
+      setData(overview)
+      setRevision(value => value + 1)
+      const refreshedAt = Date.now()
+      setNow(refreshedAt)
+      setNextRefreshAt(refreshedAt + REFRESH_INTERVAL)
+      return true
+    }
+    catch (e) { setError(e instanceof Error ? e.message : String(e)); return false }
+    finally { setBusy(false) }
+  }
+  async function addRoom(event: FormEvent) {
+    event.preventDefault()
+    if (await mutate('/rooms', { id: roomId, name: roomName, playlist_id: playlistId })) {
+      setRoomId(''); setRoomName(''); setPlaylistId(''); setRoomDialogOpen(false)
+    }
+  }
+  return <section className="osu-page">
+    <Link to="/" className="osu-back"><ArrowLeft size={17} />返回功能選項</Link>
+    <h1>OSU!</h1>
+    <nav className="osu-tabs" aria-label="OSU 功能">{tabs.map(({path, label, icon: Icon}) => <NavLink key={path} to={`/osu/${path}`}><Icon size={18} />{label}</NavLink>)}</nav>
+    {error && <p className="osu-error" role="alert">{error}</p>}
+    {data && (!data.ircConfigured || !data.apiConfigured) && <p className="osu-warning">尚未設定{!data.ircConfigured ? ' IRC 憑證' : ''}{!data.apiConfigured ? ' API 憑證' : ''}，部分監聽或成績功能需等待設定。</p>}
+    {!data ? <p>載入中…</p> : <Routes>
+      <Route index element={<Navigate to="/osu/rooms" replace />} />
+      <Route path="rooms" element={<>
+      <div className="osu-heading"><h2>房間列表</h2><div className="osu-actions">
+        <button disabled={busy} aria-haspopup="dialog" onClick={() => { setError(''); setRoomDialogOpen(true) }}>建立監聽</button>
+        <button disabled={busy} onClick={() => void mutate('/rooms/refresh', {})}><RefreshCw size={16} />刷新({remaining})</button>
+      </div></div>
+      {roomDialogOpen && <OsuDialog title="建立監聽" busy={busy} onClose={() => setRoomDialogOpen(false)}>
+        <form className="osu-dialog-form" onSubmit={addRoom}>
+          <label>房間 ID 或網址<input required autoFocus disabled={busy} value={roomId} onChange={e => setRoomId(e.target.value)} placeholder="123456 或 https://osu.ppy.sh/mp/123456" /></label>
+          <label>房間名稱<input required disabled={busy} maxLength={100} value={roomName} onChange={e => setRoomName(e.target.value)} /></label>
+          <label>歌曲清單（選填）<select disabled={busy} value={playlistId} onChange={e => setPlaylistId(e.target.value)}><option value="">不指定</option>{data.playlists.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
+          {error && <p className="osu-error" role="alert">{error}</p>}
+          <div className="osu-dialog-actions">
+            <button type="button" className="osu-secondary-button" disabled={busy} onClick={() => setRoomDialogOpen(false)}>取消</button>
+            <button type="submit" disabled={busy}>建立監聽</button>
+          </div>
+        </form>
+      </OsuDialog>}
+      <div className="osu-list">{data.rooms.map(room => {
+        const playlist = data.playlists.find(item => item.id === room.playlist_id)
+        return <article className="osu-list-card" key={room.id}>
+          <Link className="osu-room-link" to={`/osu/rooms/${room.id}`}><strong>{room.name}</strong><span>#{room.id} · {room.status} · {room.players.length} 位玩家</span></Link>
+          <div className="osu-room-playlist"><span>歌曲清單 </span>{playlist ? <Link to={`/osu/playlists/${playlist.id}`}>{playlist.name}</Link> : <span>未指定</span>}</div>
+        </article>
+      })}</div>{!data.rooms.length && <p>目前沒有監聽房間</p>}</>} />
+      <Route path="rooms/:id" element={<RoomDetail data={data} mutate={mutate} busy={busy} revision={revision} remaining={remaining} operationError={error} clearError={() => setError('')} />} />
+      <Route path="playlists" element={<PlaylistList data={data} mutate={mutate} busy={busy} remaining={remaining} error={error} clearError={() => setError('')} />} />
+      <Route path="playlists/:id" element={<PlaylistDetail data={data} mutate={mutate} busy={busy} remaining={remaining} error={error} clearError={() => setError('')} />} />
+      <Route path="ranking" element={<Rankings revision={revision} remaining={remaining} busy={busy} refresh={() => mutate('')} />} />
+      <Route path="records" element={<Records data={data} />} />
+      <Route path="records/:id" element={<Records data={data} />} />
+      <Route path="account" element={<AccountLink data={data} busy={busy} mutate={mutate} error={error} />} />
+    </Routes>}
+  </section>
+}
