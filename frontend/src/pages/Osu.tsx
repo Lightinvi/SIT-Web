@@ -17,7 +17,7 @@ type Playlist = {
   id: number; name: string; maps: MapEntry[]; creator_id: string | null; creator: string | null
   min_stars: number | null; max_stars: number | null; editors: MemberOption[]; is_owner: boolean; can_edit: boolean; can_delete: boolean
 }
-type Score = { room_id: number; game_id: number; user_id: number; username: string; beatmap_id: number; title: string; played_at: string; score: number; accuracy: number | null; statistics: Record<string, number> }
+type Score = { room_id: number; game_id: number; user_id: number; username: string; beatmap_id: number; title: string; played_at: string; score: number; accuracy: number | null; max_combo: number | null; statistics: Record<string, number> }
 type Beatmap = {
   id: number; title: string | null; artist: string | null; version: string | null; creator: string | null
   cover: string | null; mode: string | null; stars: number | null; bpm: number | null
@@ -65,10 +65,10 @@ function averageAccuracy(scores: Score[]) {
 }
 
 function ScoreTable({ scores, grouped = false }: { scores: Score[]; grouped?: boolean }) {
-  return <div className="osu-table"><table><thead><tr>{!grouped && <th>歌曲</th>}<th>玩家</th><th>分數</th><th>準確率</th><th>300</th><th>100</th><th>50</th><th>Miss</th>{!grouped && <th>時間</th>}</tr></thead><tbody>
+  return <div className="osu-table"><table><thead><tr>{!grouped && <th>歌曲</th>}<th>玩家</th><th>分數</th><th>準確率</th><th>最大連擊</th><th>300</th><th>100</th><th>50</th><th>Miss</th>{!grouped && <th>時間</th>}</tr></thead><tbody>
     {scores.map(score => <tr key={`${score.room_id}-${score.game_id}-${score.user_id}`}>
       {!grouped && <td><a href={`https://osu.ppy.sh/beatmaps/${score.beatmap_id}`} target="_blank" rel="noreferrer">{score.title}</a></td>}
-      <td>{score.username}</td><td>{number(score.score)}</td><td>{accuracyText(score.accuracy)}</td>
+      <td>{score.username}</td><td>{number(score.score)}</td><td>{accuracyText(score.accuracy)}</td><td>{score.max_combo == null ? '—' : number(score.max_combo)}</td>
       {[['count_300', 'great'], ['count_100', 'ok'], ['count_50', 'meh'], ['count_miss', 'miss']].map(([legacy, modern]) => <td key={legacy}>{score.statistics[legacy] ?? score.statistics[modern] ?? '—'}</td>)}
       {!grouped && <td>{new Date(score.played_at).toLocaleString('zh-TW')}</td>}
     </tr>)}

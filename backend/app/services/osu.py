@@ -39,7 +39,7 @@ def ensure_schema(tx):
         """CREATE TABLE IF NOT EXISTS osu_scores (
             room_id INTEGER NOT NULL, game_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
             username TEXT NOT NULL, beatmap_id INTEGER NOT NULL, title TEXT NOT NULL,
-            played_at TEXT NOT NULL, score INTEGER NOT NULL, statistics TEXT NOT NULL, accuracy REAL,
+            played_at TEXT NOT NULL, score INTEGER NOT NULL, statistics TEXT NOT NULL, accuracy REAL, max_combo INTEGER,
             PRIMARY KEY (room_id, game_id, user_id))""",
         "CREATE INDEX IF NOT EXISTS osu_scores_beatmap_user ON osu_scores (beatmap_id,user_id)",
     ):
@@ -49,9 +49,12 @@ def ensure_schema(tx):
     for column, kind in (('creator_id', 'TEXT'), ('creator_name', 'TEXT'), ('min_stars', 'REAL'), ('max_stars', 'REAL')):
         if column not in playlist_columns:
             tx.execute(f'ALTER TABLE osu_playlists ADD COLUMN {column} {kind}')
-    if 'accuracy' not in {column['name'] for column in tx.query('PRAGMA table_info(osu_scores)')}:
-        tx.execute('ALTER TABLE osu_scores ADD COLUMN accuracy REAL')
-        # Import existing matches again once so stored scores can receive their accuracy.
+    score_columns = {column['name'] for column in tx.query('PRAGMA table_info(osu_scores)')}
+    for column, kind in (('accuracy', 'REAL'), ('max_combo', 'INTEGER')):
+        if column not in score_columns:
+            tx.execute(f'ALTER TABLE osu_scores ADD COLUMN {column} {kind}')
+    if not {'accuracy', 'max_combo'}.issubset(score_columns):
+        # Revisit existing matches once to populate newly recorded score attributes.
         tx.execute('UPDATE osu_rooms SET synced_at=NULL')
 
 
@@ -146,8 +149,8 @@ def parse_mods(value):
         mods.append(aliases.get(key, mod))
     return mods
 
-def sync_match(sql, api, room):
-    """Read all match pages and upsert completed games, including missed rounds."""
+def sync_match(sql, api, room, *, existing_only=False):
+    """Import completed games or fill missing attributes on already saved scores."""
     path = f"matches/{room['id']}?limit=100"
     pages = []
     cursor = None
@@ -169,7 +172,7 @@ def sync_match(sql, api, room):
     users = {u['id']: u['username'] for page in pages for u in page['users']}
     with sql.transaction(immediate=True) as tx:
         current = tx.query('SELECT active,started_at FROM osu_rooms WHERE id=?', (room['id'],))
-        if not current or not current[0]['active'] or current[0]['started_at'] != room['started_at']:
+        if not current or bool(current[0]['active']) != (not existing_only) or current[0]['started_at'] != room['started_at']:
             return
         for page in reversed(pages):
             for event in page['events']:
@@ -179,20 +182,23 @@ def sync_match(sql, api, room):
                 before_monitoring = game['end_time'].replace('T', ' ')[:19] < room['started_at']
                 for score in game['scores']:
                     accuracy = score.get('accuracy')
-                    if before_monitoring:
-                        # A restarted monitor may still have earlier saved scores for this room.
-                        tx.execute('UPDATE osu_scores SET accuracy=COALESCE(?,accuracy) WHERE room_id=? AND game_id=? AND user_id=?',
-                                   (accuracy, room['id'], game['id'], score['user_id']))
+                    max_combo = score.get('max_combo')
+                    if existing_only or before_monitoring:
+                        # Only enrich existing records outside the active monitoring period.
+                        tx.execute('''UPDATE osu_scores SET accuracy=COALESCE(?,accuracy),max_combo=COALESCE(?,max_combo)
+                            WHERE room_id=? AND game_id=? AND user_id=?''',
+                                   (accuracy, max_combo, room['id'], game['id'], score['user_id']))
                         continue
                     tx.execute("""INSERT INTO osu_scores
-                        (room_id,game_id,user_id,username,beatmap_id,title,played_at,score,statistics,accuracy)
-                        VALUES (?,?,?,?,?,?,?,?,?,?)
+                        (room_id,game_id,user_id,username,beatmap_id,title,played_at,score,statistics,accuracy,max_combo)
+                        VALUES (?,?,?,?,?,?,?,?,?,?,?)
                         ON CONFLICT(room_id,game_id,user_id) DO UPDATE SET
                         username=excluded.username, score=excluded.score, statistics=excluded.statistics,
-                        title=excluded.title, accuracy=COALESCE(excluded.accuracy,osu_scores.accuracy)""",
+                        title=excluded.title, accuracy=COALESCE(excluded.accuracy,osu_scores.accuracy),
+                        max_combo=COALESCE(excluded.max_combo,osu_scores.max_combo)""",
                         (room['id'], game['id'], score['user_id'], users.get(score['user_id'], str(score['user_id'])),
                          game['beatmap_id'], map_title(game.get('beatmap')), game['end_time'],
-                         score.get('score', score.get('total_score', 0)), json.dumps(score.get('statistics') or {}), accuracy))
+                         score.get('score', score.get('total_score', 0)), json.dumps(score.get('statistics') or {}), accuracy, max_combo))
         tx.execute('UPDATE osu_rooms SET synced_at=?, active=CASE WHEN ? THEN 0 ELSE active END WHERE id=?',
                    (int(time.time()), bool(pages[0]['match'].get('end_time')), room['id']))
 
@@ -309,6 +315,8 @@ class Monitor:
             ready = False
             last_poll = {}
             last_score_poll = {}
+            last_backfill = -60
+            backfill_retry = {}
             last_check = 0
             while True:
                 try:
@@ -369,6 +377,19 @@ class Monitor:
                             sync_match(self.sql, self.api, room)
                         except (OSError, ValueError, KeyError, TypeError):
                             self.status(rid, 'IRC 已連線，成績同步失敗' if rid in self.joined else '等待加入房間／成績同步失敗')
+                if self.api.configured and now - last_backfill >= 60:
+                    last_backfill = now
+                    with self.sql.transaction() as tx:
+                        pending = tx.query('''SELECT r.* FROM osu_rooms r WHERE r.active=0 AND r.synced_at IS NULL
+                            AND EXISTS (SELECT 1 FROM osu_scores s WHERE s.room_id=r.id AND s.max_combo IS NULL)
+                            ORDER BY r.id''')
+                    room = next((room for room in pending if backfill_retry.get(room['id'], 0) <= now), None)
+                    if room is not None:
+                        try:
+                            sync_match(self.sql, self.api, room, existing_only=True)
+                            backfill_retry.pop(room['id'], None)
+                        except (OSError, ValueError, KeyError, TypeError):
+                            backfill_retry[room['id']] = now + 300
 
     def run(self, lock_path):
         Path(lock_path).parent.mkdir(parents=True, exist_ok=True)

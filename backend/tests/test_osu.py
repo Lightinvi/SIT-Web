@@ -91,7 +91,7 @@ class OsuTests(unittest.TestCase):
                 self.assertEqual(refreshed['refresh_pending'], 0)
                 event = {'id': 1, 'game': {'id': 7, 'end_time': '2099-01-01T00:00:00Z',
                          'beatmap_id': 34, 'beatmap': {'id': 34}, 'scores': [
-                             {'user_id': 9, 'score': 555, 'accuracy': 0.9575, 'statistics': {'count_300': 10}}]}}
+                             {'user_id': 9, 'score': 555, 'accuracy': 0.9575, 'max_combo': 123, 'statistics': {'count_300': 10}}]}}
                 with patch.object(monitor.api, 'get', return_value={
                     'events': [event], 'first_event_id': 1, 'users': [{'id': 9, 'username': 'Player Name'}],
                     'match': {'end_time': None},
@@ -102,6 +102,7 @@ class OsuTests(unittest.TestCase):
                 self.assertEqual(len(history), 1)
                 self.assertEqual(history[0]['statistics']['count_300'], 10)
                 self.assertEqual(history[0]['accuracy'], 0.9575)
+                self.assertEqual(history[0]['max_combo'], 123)
                 self.assertEqual(client.post('/api/osu/rooms/123/stop', json={}, headers=headers).status_code, 200)
                 self.assertEqual(client.get('/api/osu').json['rooms'], [])
 
@@ -119,7 +120,7 @@ class OsuTests(unittest.TestCase):
                            (1, 2, 3, 'Player', 4, 'Song', '2025-01-01T00:00:00Z', 123, '{}'))
                 ensure_schema(tx)
                 ensure_schema(tx)
-                self.assertEqual(tx.query('SELECT score, accuracy FROM osu_scores'), [{'score': 123, 'accuracy': None}])
+                self.assertEqual(tx.query('SELECT score, accuracy, max_combo FROM osu_scores'), [{'score': 123, 'accuracy': None, 'max_combo': None}])
                 tx.execute("INSERT INTO osu_beatmaps VALUES (?,?)", (4, '{"id": 4}'))
             monitor = Monitor(sql)
             with patch.object(monitor.api, 'get', return_value={'id': 4, 'total_length': 200}) as get:
@@ -292,3 +293,28 @@ class OsuTests(unittest.TestCase):
                 self.assertEqual(ranking['accuracies'][0]['score'], 800)
                 self.assertAlmostEqual(ranking['accuracies'][0]['accuracy'], 0.99)
                 self.assertEqual(client.get('/api/osu/rankings/maps/999').json, {'scores': [], 'accuracies': []})
+
+
+    def test_closed_room_combo_backfill_only_updates_recorded_scores(self):
+        with tempfile.TemporaryDirectory() as directory:
+            sql = SQLManager(str(Path(directory) / 'old.db'))
+            with sql.transaction(immediate=True) as tx:
+                ensure_schema(tx)
+                tx.execute("INSERT INTO osu_rooms (id,name,active,started_at) VALUES (1,'Old room',0,'2025-01-01 00:00:00')")
+                tx.execute('''INSERT INTO osu_scores (room_id,game_id,user_id,username,beatmap_id,title,played_at,score,statistics)
+                    VALUES (?,?,?,?,?,?,?,?,?)''', (1, 7, 3, 'Player', 34, 'Song', '2025-01-02T00:00:00Z', 123, '{}'))
+                room = tx.query('SELECT * FROM osu_rooms WHERE id=1')[0]
+            monitor = Monitor(sql)
+            with patch.object(monitor.api, 'get', return_value={
+                'events': [{'id': 1, 'game': {'id': 7, 'beatmap_id': 34, 'end_time': '2025-01-02T00:00:00Z',
+                    'scores': [{'user_id': 3, 'score': 999, 'accuracy': 0.8, 'max_combo': 42},
+                               {'user_id': 4, 'score': 200, 'max_combo': 100}]}}],
+                'first_event_id': 1, 'users': [], 'match': {'end_time': '2025-01-03T00:00:00Z'}
+            }):
+                sync_match(sql, monitor.api, room, existing_only=True)
+            with sql.transaction() as tx:
+                self.assertEqual(tx.query('SELECT user_id,score,accuracy,max_combo FROM osu_scores'),
+                                 [{'user_id': 3, 'score': 123, 'accuracy': 0.8, 'max_combo': 42}])
+                updated = tx.query('SELECT active,synced_at FROM osu_rooms WHERE id=1')[0]
+                self.assertEqual(updated['active'], 0)
+                self.assertIsNotNone(updated['synced_at'])
