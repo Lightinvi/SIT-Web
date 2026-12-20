@@ -5,7 +5,8 @@ import time
 from urllib.error import HTTPError
 
 from app.models.member import ensure_member_schema
-from app.services.osu import OsuAPI
+from app.services.osu import OsuAPI, ensure_schema
+from app.services.osu_irc import ensure_irc_schema, irc_username, remove_irc
 
 
 class OsuAccountError(ValueError):
@@ -23,6 +24,7 @@ def ensure_account_schema(tx):
         avatar_url TEXT,
         linked_at INTEGER NOT NULL
     )""")
+    ensure_irc_schema(tx)
 
 
 def profile_id(value):
@@ -50,6 +52,8 @@ def set_account(sql, discord_user_id, profile):
         ensure_account_schema(tx)
         ensure_member(tx, discord_user_id)
         if profile is None:
+            ensure_schema(tx)
+            remove_irc(tx, discord_user_id)
             tx.execute('DELETE FROM osu_account_links WHERE discord_user_id=?', (discord_user_id,))
             return None
 
@@ -70,6 +74,10 @@ def set_account(sql, discord_user_id, profile):
     try:
         with sql.transaction(immediate=True) as tx:
             ensure_member(tx, discord_user_id)
+            prior = account_link(tx, discord_user_id)
+            if prior and (prior['osu_user_id'] != uid or irc_username(prior['osu_username']).lower() != irc_username(user['username']).lower()):
+                ensure_schema(tx)
+                remove_irc(tx, discord_user_id)
             tx.execute("""INSERT INTO osu_account_links
                 (discord_user_id, osu_user_id, osu_username, avatar_url, linked_at)
                 VALUES (?, ?, ?, ?, ?)

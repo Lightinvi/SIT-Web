@@ -64,6 +64,9 @@ def log_page(directory, secret, cursor=None):
     return LogReader(directory, secret).log_page(cursor)
 
 
+PRIVATE_TABLES = {'osu_irc_credentials'}
+
+
 class DatabaseReader:
     """Inspect database pages through an injected read dependency.
     透過資料庫相依項目提供有界的搜尋與分頁查閱。
@@ -112,7 +115,7 @@ class DatabaseReader:
         if direction not in ('asc', 'desc') or offset < 0:
             raise ValueError('Invalid pagination')
         with db.transaction() as tx:
-            if table not in tx.list_tables():
+            if table in PRIVATE_TABLES or table not in tx.list_tables():
                 raise ValueError('Unknown table')
             columns = tx.query(f'PRAGMA table_info({identifier(table)})')
             names = [column['name'] for column in columns]

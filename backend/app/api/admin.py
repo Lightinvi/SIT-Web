@@ -10,6 +10,7 @@ from flask import Blueprint, current_app, g, jsonify, request, session
 from app.api.auth import current_user, database
 from app.models.member import ensure_member_schema
 from app.services.discord import DiscordError
+from app.services.admin_reader import PRIVATE_TABLES
 from app.services.roles import highest_role
 from app.services.osu_accounts import OsuAccountError, ensure_account_schema, set_account
 from app.models.star_shard import ShardError
@@ -207,7 +208,7 @@ def tables():
         >>> response = client.get('/api/admin/database')
         受保護端點須先為測試用戶端建立有效登入；POST 的 payload 與 headers 須依端點準備。
     """
-    return jsonify(tables=current_app.extensions['sql'].list_tables())
+    return jsonify(tables=[table for table in current_app.extensions['sql'].list_tables() if table not in PRIVATE_TABLES])
 
 
 @admin_bp.get('/database/<table>')

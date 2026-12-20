@@ -111,3 +111,8 @@
 .osu-ranking-table td:nth-child(3) strong { color: #9e3367; }
 .osu-ranking-map-picker { max-width: 720px; margin: 12px 0; }
 @media (max-width: 850px) { .osu-ranking-grid { grid-template-columns: minmax(0, 1fr); } }
+.osu-playlist-map-table { max-height: 684px; overflow: auto; scrollbar-gutter: stable; }
+.osu-playlist-map-table th { position: sticky; top: 0; z-index: 1; height: 44px; box-shadow: 0 1px 0 #d7dfdf; }
+.osu-playlist-map-table td { height: 64px; padding: 10px 12px; }
+.osu-page .osu-playlist-map-table th button { display: inline-flex; gap: 5px; padding: 0; border: 0; background: transparent; color: inherit; font: inherit; }
+.osu-playlist-map-table th[aria-sort="ascending"] button, .osu-playlist-map-table th[aria-sort="descending"] button { color: #9e3367; }

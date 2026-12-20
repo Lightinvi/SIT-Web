@@ -73,16 +73,20 @@ class AdminTests(unittest.TestCase):
             self.assertEqual(response.json['account']['discord_user_id'], '222')
             self.assertEqual(response.json['account']['osu_user_id'], 123)
             self.assertEqual(member.get('/api/osu').json['account']['osu_username'], 'osu-123')
+            self.assertEqual(member.post('/api/osu/account/irc', json={'password': 'irc-test'}, headers=headers).status_code, 200)
             self.assertIsNone(self.client.get('/api/osu/account').json['account'])
             self.assertEqual(self.client.post('/api/osu/account', json={'profile': '123'}, headers=headers).status_code, 409)
             with patch.object(self.service, '_request', return_value={'user': {'id': '222'}, 'roles': [MEMBER]}):
                 self.assertEqual(member.get('/api/admin/osu/accounts').status_code, 403)
                 self.assertEqual(member.post('/api/admin/osu/accounts/111', json={'profile': '789'}, headers=headers).status_code, 403)
             with patch.object(self.service, '_request', return_value=self.live):
+                self.assertNotIn('osu_irc_credentials', self.client.get('/api/admin/database').json['tables'])
+                self.assertEqual(self.client.get('/api/admin/database/osu_irc_credentials').status_code, 400)
                 self.assertEqual(self.client.post('/api/admin/osu/accounts/222', json={'profile': '456'}).status_code, 403)
                 self.assertEqual(self.client.post('/api/admin/osu/accounts/999', json={'profile': '456'}, headers=headers).status_code, 404)
                 response = self.client.post('/api/admin/osu/accounts/222', json={'profile': '456'}, headers=headers)
                 self.assertEqual(response.status_code, 200)
+                self.assertIsNone(member.get('/api/osu/account/irc').json['irc'])
                 rows = self.client.get('/api/admin/osu/accounts').json['members']
                 linked = next(row for row in rows if row['discord_user_id'] == '222')
                 self.assertEqual(linked['osu_user_id'], 456)

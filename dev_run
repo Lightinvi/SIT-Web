@@ -15,7 +15,7 @@ fail() {
 command -v node >/dev/null || fail 'Node.js is missing. Install Node.js 24 or use .tools/node.'
 command -v setsid >/dev/null || fail 'setsid is required. Run this script in Linux/WSL with util-linux installed.'
 [[ -f "$VITE" ]] || fail 'Frontend dependencies are missing. Run npm ci in frontend/.'
-"$PYTHON" -c 'import flask, dotenv' || fail 'Run .venv/bin/python -m pip install -r backend/requirements.txt.'
+"$PYTHON" -c 'import flask, dotenv, cryptography' || fail 'Run .venv/bin/python -m pip install -r backend/requirements.txt.'
 
 # Check both ports before starting either server. Do not terminate other programs.
 "$PYTHON" - <<'PY'

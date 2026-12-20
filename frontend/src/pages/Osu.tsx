@@ -2,16 +2,19 @@ import { useEffect, useId, useRef, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
 import Select from 'react-select'
 import { Link, NavLink, Navigate, Route, Routes, useNavigate, useParams } from 'react-router-dom'
-import { ArrowLeft, ListMusic, Users, Trophy, History, RefreshCw, ChevronDown, Link2 } from 'lucide-react'
+import { ArrowLeft, ListMusic, Users, Trophy, History, RefreshCw, ChevronDown, Link2, ArrowUpDown, ChevronUp } from 'lucide-react'
 import type { OsuAccountLink } from '../api/osuAccounts'
 import './Osu.css'
 
 type Player = { id: number; username: string; mods?: string[] | null }
-type Room = { id: number; name: string; status: string; playlist_id: number | null; players: Player[]; beatmap_id: number | null; synced_at: number | null; random_pending: number; refresh_pending: number }
+type Room = { id: number; name: string; status: string; playlist_id: number | null; players: Player[]; beatmap_id: number | null; synced_at: number | null; random_pending: number; refresh_pending: number; owner_id: string | null; owner_name: string | null; can_manage: boolean }
 type MapEntry = {
   beatmap_id: number; title: string; stars: number | null; bpm: number | null; cs: number | null
   ar: number | null; od: number | null; hp: number | null; mode: string | null; total_length: number | null; cover: string | null
 }
+type MapSortKey = 'title' | 'stars' | 'total_length' | 'bpm' | 'cs' | 'ar' | 'od' | 'hp'
+type MapSort = { key: MapSortKey; descending: boolean }
+const mapNameCollator = new Intl.Collator('zh-TW', { numeric: true, sensitivity: 'base' })
 type MemberOption = { userId: string; username: string | null; displayName: string | null }
 type Playlist = {
   id: number; name: string; maps: MapEntry[]; creator_id: string | null; creator: string | null
@@ -24,7 +27,8 @@ type Beatmap = {
   cs: number | null; ar: number | null; od: number | null; hp: number | null; total_length?: number | null
 }
 type RoomData = { room: Room; scores: Score[]; beatmap: Beatmap | null }
-type Overview = { rooms: Room[]; playlists: Playlist[]; players: { user_id: number; username: string; plays: number }[]; account: OsuAccountLink | null; csrfToken: string; ircConfigured: boolean; apiConfigured: boolean }
+type IrcAssociation = { username: string; status: 'pending' | 'verified' | 'connected' | 'offline' | 'invalid' | 'key_error'; verified_at: number | null; verified: boolean }
+type Overview = { rooms: Room[]; playlists: Playlist[]; players: { user_id: number; username: string; plays: number }[]; account: OsuAccountLink | null; irc: IrcAssociation | null; csrfToken: string; ircConfigured: boolean; apiConfigured: boolean }
 
 type PlaylistPageProps = {
   data: Overview; busy: boolean; remaining: number; error: string
@@ -148,13 +152,14 @@ function RoomDetail({ data, mutate, busy, revision, remaining, operationError, c
   const { room, scores } = detail
   const listedRoom = data.rooms.find(item => item.id === room.id)
   const playlist = data.playlists.find(item => item.id === (listedRoom ? listedRoom.playlist_id : room.playlist_id))
+  const canManage = Boolean(listedRoom?.can_manage)
   return <>
-    <div className="osu-heading"><div><h2>{room.name}</h2><p>#{room.id} · {room.status}</p></div><div className="osu-actions">
-      <button disabled={busy || !playlist?.maps.length} onClick={() => void mutate(`/rooms/${id}/random`, {})}>隨機選歌</button>
-      <button disabled={busy} aria-haspopup="dialog" onClick={() => { clearError(); setStopOpen(true) }}>停止監聽</button>
+    <div className="osu-heading"><div><h2>{room.name}</h2><p>#{room.id} · {room.status}{room.owner_name && ` · 監聽者 ${room.owner_name}`}</p></div><div className="osu-actions">
+      {canManage && <button disabled={busy || !playlist?.maps.length} onClick={() => void mutate(`/rooms/${id}/random`, {})}>隨機選歌</button>}
+      {canManage && <button disabled={busy} aria-haspopup="dialog" onClick={() => { clearError(); setStopOpen(true) }}>停止監聽</button>}
       <button disabled={busy} onClick={() => void mutate(`/rooms/${id}/refresh`, {})}><RefreshCw size={16} />刷新({remaining})</button>
     </div></div>
-    {stopOpen && <OsuDialog title="停止監聽" busy={busy} onClose={() => setStopOpen(false)}>
+    {stopOpen && canManage && <OsuDialog title="停止監聽" busy={busy} onClose={() => setStopOpen(false)}>
       <p>確定要停止監聽「{room.name}」（#{room.id}）嗎？</p>
       {operationError && <p className="osu-error" role="alert">{operationError}</p>}
       <div className="osu-dialog-actions">
@@ -165,7 +170,7 @@ function RoomDetail({ data, mutate, busy, revision, remaining, operationError, c
       </div>
     </OsuDialog>}
     <h3>目前歌曲</h3><CurrentBeatmap beatmap={detail.beatmap} id={room.beatmap_id} />
-    <div className="osu-form"><label>房間歌曲清單<select disabled={busy || !listedRoom} value={playlist?.id ?? ''} onChange={event => void mutate(`/rooms/${id}/playlist`, { playlist_id: event.target.value ? Number(event.target.value) : null })}><option value="">不指定</option>{data.playlists.map(item => <option key={item.id} value={item.id}>{item.name}（{item.maps.length} 首）</option>)}</select></label>
+    <div className="osu-form"><label>房間歌曲清單<select disabled={busy || !canManage} value={playlist?.id ?? ''} onChange={event => void mutate(`/rooms/${id}/playlist`, { playlist_id: event.target.value ? Number(event.target.value) : null })}><option value="">不指定</option>{data.playlists.map(item => <option key={item.id} value={item.id}>{item.name}（{item.maps.length} 首）</option>)}</select></label>
       {playlist && <Link className="osu-room-playlist-link" to={`/osu/playlists/${playlist.id}`}>查看歌曲清單</Link>}
     </div>
     {error && <p role="alert">{error}</p>}
@@ -325,6 +330,7 @@ function PlaylistDetail({ data, busy, remaining, error, mutate, clearError }: Pl
   const [query, setQuery] = useState('')
   const [min, setMin] = useState('')
   const [max, setMax] = useState('')
+  const [sort, setSort] = useState<MapSort>({ key: 'title', descending: false })
   const playlist = data.playlists.find(item => item.id === Number(id))
   if (!playlist) return <h2>找不到歌曲清單</h2>
   const keyword = query.trim().toLocaleLowerCase()
@@ -335,7 +341,25 @@ function PlaylistDetail({ data, busy, remaining, error, mutate, clearError }: Pl
     if (lower > upper || lower < 0 || upper < 0) return false
     return map.title.toLocaleLowerCase().includes(keyword)
       && (!filteringStars || (map.stars != null && map.stars >= lower && map.stars <= upper))
+  }).sort((a, b) => {
+    const left = a[sort.key]
+    const right = b[sort.key]
+    if (left == null && right != null) return 1
+    if (right == null && left != null) return -1
+    const comparison = typeof left === 'number' && typeof right === 'number'
+      ? left - right : mapNameCollator.compare(String(left ?? ''), String(right ?? ''))
+    return comparison * (sort.descending ? -1 : 1)
+      || mapNameCollator.compare(a.title, b.title) || a.beatmap_id - b.beatmap_id
   })
+  function sortableHeader(key: MapSortKey, label: string) {
+    const active = sort.key === key
+    const Icon = active ? (sort.descending ? ChevronDown : ChevronUp) : ArrowUpDown
+    return <th key={key} aria-sort={active ? (sort.descending ? 'descending' : 'ascending') : 'none'}>
+      <button type="button" onClick={() => setSort(previous => ({ key, descending: previous.key === key ? !previous.descending : false }))}>
+        {label}<Icon size={15} aria-hidden="true" />
+      </button>
+    </th>
+  }
   return <>
     <div className="osu-heading"><h2>{playlist.name}</h2><div className="osu-actions">
       {playlist.can_edit && <button disabled={busy} aria-haspopup="dialog" onClick={() => { clearError(); setBeatmap(''); setAddMapOpen(true) }}>新增歌曲</button>}
@@ -351,7 +375,10 @@ function PlaylistDetail({ data, busy, remaining, error, mutate, clearError }: Pl
     <h3>歌曲（{filtered.length === playlist.maps.length ? playlist.maps.length : `${filtered.length} / ${playlist.maps.length}`} 首）</h3>
     <PlaylistFilters query={query} min={min} max={max} placeholder="搜尋圖譜名稱" setQuery={setQuery} setMin={setMin} setMax={setMax} />
     {lower > upper && <p role="alert">最低星數不可大於最高星數</p>}
-    <div className="osu-table"><table><thead><tr><th>圖譜名稱</th><th>模式</th><th>星數</th><th>長度</th><th>BPM</th><th>CS</th><th>AR</th><th>OD</th><th>HP</th>{playlist.can_edit && <th>操作</th>}</tr></thead><tbody>
+    <div className="osu-table osu-playlist-map-table" tabIndex={filtered.length > 10 ? 0 : undefined} aria-label="歌曲清單"><table><thead><tr>
+      {sortableHeader('title', '圖譜名稱')}<th>模式</th>{sortableHeader('stars', '星數')}{sortableHeader('total_length', '長度')}
+      {sortableHeader('bpm', 'BPM')}{sortableHeader('cs', 'CS')}{sortableHeader('ar', 'AR')}{sortableHeader('od', 'OD')}{sortableHeader('hp', 'HP')}
+      {playlist.can_edit && <th>操作</th>}</tr></thead><tbody>
       {filtered.map(map => <tr key={map.beatmap_id}>
         <td><a className="osu-playlist-map" href={`https://osu.ppy.sh/beatmaps/${map.beatmap_id}`} target="_blank" rel="noreferrer">
           {map.cover && <img src={map.cover} alt="" loading="lazy" />}{map.title}
@@ -411,6 +438,14 @@ function AccountLink({ data, busy, mutate, error }: { data: Overview; busy: bool
   const [profile, setProfile] = useState('')
   const account = data.account
   const [confirmUnlink, setConfirmUnlink] = useState(false)
+  const [ircPassword, setIrcPassword] = useState('')
+  const [confirmIrcUnlink, setConfirmIrcUnlink] = useState(false)
+  const irc = data.irc
+  const ircLabels: Record<IrcAssociation['status'], string> = {
+    pending: '等待驗證', verified: '已關聯', connected: '已關聯 · 連線中',
+    offline: irc?.verified ? '已關聯 · 等待重連' : '等待重連驗證',
+    invalid: 'IRC 密碼驗證失敗', key_error: '憑證無法解密，請重新關聯',
+  }
   return <>
     <h2>帳號關聯</h2>
     <div className="osu-panel osu-account-panel">
@@ -430,8 +465,35 @@ function AccountLink({ data, busy, mutate, error }: { data: Overview; busy: bool
         {account && <button type="button" className="osu-secondary-button" disabled={busy} onClick={() => setConfirmUnlink(true)}>解除關聯</button>}
       </form>
     </div>
+    {account && <div className="osu-panel osu-account-panel">
+      <h3>IRC 帳號關聯</h3>
+      <dl className="osu-playlist-info">
+        <div><dt>IRC 使用者名稱</dt><dd>{irc?.username || account.osu_username.replaceAll(' ', '_')}</dd></div>
+        <div><dt>關聯狀態</dt><dd>{irc ? ircLabels[irc.status] : '尚未關聯'}</dd></div>
+      </dl>
+      <p>請從 <a href="https://osu.ppy.sh/home/account/edit" target="_blank" rel="noreferrer">osu! 帳號設定</a> 取得 IRC 密碼。</p>
+      <form className="osu-form" onSubmit={async event => {
+        event.preventDefault()
+        if (await mutate('/account/irc', { password: ircPassword })) setIrcPassword('')
+      }}>
+        <label>IRC 密碼<input type="password" autoComplete="new-password" required disabled={busy}
+          value={ircPassword} onChange={event => setIrcPassword(event.target.value)} placeholder="輸入 IRC 密碼" /></label>
+        <button disabled={busy || !ircPassword}>{irc ? '更新 IRC 關聯' : '關聯 IRC'}</button>
+        {irc && <button type="button" className="osu-secondary-button" disabled={busy} onClick={() => setConfirmIrcUnlink(true)}>解除 IRC 關聯</button>}
+      </form>
+    </div>}
+    {confirmIrcUnlink && irc && <OsuDialog title="解除 IRC 關聯" busy={busy} onClose={() => setConfirmIrcUnlink(false)}>
+      <p>確定解除 IRC 關聯？此帳號建立的房間將停止監聽。</p>
+      {error && <p className="osu-error" role="alert">{error}</p>}
+      <div className="osu-dialog-actions">
+        <button className="osu-secondary-button" type="button" disabled={busy} onClick={() => setConfirmIrcUnlink(false)}>取消</button>
+        <button className="osu-danger-button" type="button" disabled={busy} onClick={async () => {
+          if (await mutate('/account/irc', { password: null })) setConfirmIrcUnlink(false)
+        }}>確認解除</button>
+      </div>
+    </OsuDialog>}
     {confirmUnlink && account && <OsuDialog title="解除帳號關聯" busy={busy} onClose={() => setConfirmUnlink(false)}>
-      <p>確定解除與 {account.osu_username} 的關聯嗎？</p>
+      <p>確定解除與 {account.osu_username} 的關聯嗎？IRC 關聯及此帳號建立的房間監聽也會解除。</p>
       {error && <p className="osu-error" role="alert">{error}</p>}
       <div className="osu-dialog-actions">
         <button className="osu-secondary-button" type="button" disabled={busy} onClick={() => setConfirmUnlink(false)}>取消</button>
@@ -649,6 +711,26 @@ export default function Osu() {
     timer = window.setTimeout(check, 1000)
     return () => { active = false; clearTimeout(timer) }
   }, [pendingSync, busy])
+  const verifyingIrc = Boolean(data?.irc && !data.irc.verified && ['pending', 'offline'].includes(data.irc.status))
+  useEffect(() => {
+    if (!verifyingIrc || busy) return
+    let active = true
+    let timer: number
+    const deadline = Date.now() + 30_000
+    async function check() {
+      try {
+        const result = await api<{ irc: IrcAssociation | null }>('/account/irc')
+        if (!active) return
+        setData(previous => previous ? { ...previous, irc: result.irc, ircConfigured: Boolean(result.irc?.verified) } : previous)
+        if (!result.irc || result.irc.verified || !['pending', 'offline'].includes(result.irc.status)) return
+      } catch {
+        if (!active) return
+      }
+      if (Date.now() < deadline) timer = window.setTimeout(check, 1000)
+    }
+    timer = window.setTimeout(check, 1000)
+    return () => { active = false; clearTimeout(timer) }
+  }, [verifyingIrc, busy])
   async function mutate(path: string, body?: object) {
     if (!data || busy) return false
     setBusy(true); setError('')
@@ -691,15 +773,16 @@ export default function Osu() {
     <h1>OSU!</h1>
     <nav className="osu-tabs" aria-label="OSU 功能">{tabs.map(({path, label, icon: Icon}) => <NavLink key={path} to={`/osu/${path}`}><Icon size={18} />{label}</NavLink>)}</nav>
     {error && <p className="osu-error" role="alert">{error}</p>}
-    {data && (!data.ircConfigured || !data.apiConfigured) && <p className="osu-warning">尚未設定{!data.ircConfigured ? ' IRC 憑證' : ''}{!data.apiConfigured ? ' API 憑證' : ''}，部分監聽或成績功能需等待設定。</p>}
+    {data && !data.apiConfigured && <p className="osu-warning">尚未設定 osu! API 憑證，部分成績功能需等待設定。</p>}
     {!data ? <p>載入中…</p> : <Routes>
       <Route index element={<Navigate to="/osu/rooms" replace />} />
       <Route path="rooms" element={<>
       <div className="osu-heading"><h2>房間列表</h2><div className="osu-actions">
-        <button disabled={busy} aria-haspopup="dialog" onClick={() => { setError(''); setRoomDialogOpen(true) }}>建立監聽</button>
+        <button disabled={busy || !data.ircConfigured} aria-haspopup="dialog" onClick={() => { setError(''); setRoomDialogOpen(true) }}>建立監聽</button>
         <button disabled={busy} onClick={() => void mutate('/rooms/refresh', {})}><RefreshCw size={16} />刷新({remaining})</button>
       </div></div>
-      {roomDialogOpen && <OsuDialog title="建立監聽" busy={busy} onClose={() => setRoomDialogOpen(false)}>
+      {!data.ircConfigured && <p className="osu-warning">建立監聽前請先完成 <Link to="/osu/account">osu! 與 IRC 帳號關聯</Link>。</p>}
+      {roomDialogOpen && data.ircConfigured && <OsuDialog title="建立監聽" busy={busy} onClose={() => setRoomDialogOpen(false)}>
         <form className="osu-dialog-form" onSubmit={addRoom}>
           <label>房間 ID 或網址<input required autoFocus disabled={busy} value={roomId} onChange={e => setRoomId(e.target.value)} placeholder="123456 或 https://osu.ppy.sh/mp/123456" /></label>
           <label>房間名稱<input required disabled={busy} maxLength={100} value={roomName} onChange={e => setRoomName(e.target.value)} /></label>
@@ -714,7 +797,7 @@ export default function Osu() {
       <div className="osu-list">{data.rooms.map(room => {
         const playlist = data.playlists.find(item => item.id === room.playlist_id)
         return <article className="osu-list-card" key={room.id}>
-          <Link className="osu-room-link" to={`/osu/rooms/${room.id}`}><strong>{room.name}</strong><span>#{room.id} · {room.status} · {room.players.length} 位玩家</span></Link>
+          <Link className="osu-room-link" to={`/osu/rooms/${room.id}`}><strong>{room.name}</strong><span>#{room.id} · {room.status} · {room.players.length} 位玩家{room.owner_name && ` · 監聽者 ${room.owner_name}`}</span></Link>
           <div className="osu-room-playlist"><span>歌曲清單 </span>{playlist ? <Link to={`/osu/playlists/${playlist.id}`}>{playlist.name}</Link> : <span>未指定</span>}</div>
         </article>
       })}</div>{!data.rooms.length && <p>目前沒有監聽房間</p>}</>} />

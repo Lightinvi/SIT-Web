@@ -2,11 +2,13 @@
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from app import create_app
 from app.models.member import ensure_member_schema
-from app.services.osu import Monitor, ensure_schema, sync_match
+from app.services.osu import Monitor, MonitorSupervisor, ensure_schema, sync_match
+from app.services.osu_accounts import ensure_account_schema
+from app.services.osu_irc import decrypt_password, save_irc
 from app.sql import SQLManager
 
 
@@ -26,6 +28,25 @@ class OsuTests(unittest.TestCase):
                 response = client.post(f'/api/osu/playlists/{playlist}/maps', json={'beatmap': 'https://osu.ppy.sh/beatmapsets/12#osu/34'}, headers=headers)
                 self.assertEqual(response.status_code, 201)
                 room = {'id': 'https://osu.ppy.sh/community/matches/123', 'name': 'Room', 'playlist_id': playlist}
+                self.assertEqual(client.post('/api/osu/rooms', json=room, headers=headers).status_code, 403)
+                self.assertEqual(client.post('/api/osu/account/irc', json={'password': 'test'}, headers=headers).status_code, 403)
+                sql = app.extensions['sql']
+                with sql.transaction(immediate=True) as tx:
+                    ensure_account_schema(tx)
+                    tx.execute("INSERT INTO member (userId,username,createdAt,lastLoginAt) VALUES ('1','Owner',1,1)")
+                    tx.execute("INSERT INTO osu_account_links VALUES ('1',9,'test bot',NULL,1)")
+                response = client.post('/api/osu/account/irc', json={'password': 'test'}, headers=headers)
+                self.assertEqual(response.status_code, 200)
+                self.assertFalse(response.json['irc']['verified'])
+                self.assertEqual(client.post('/api/osu/rooms', json=room, headers=headers).status_code, 403)
+                with sql.transaction() as tx:
+                    credential = tx.query("SELECT * FROM osu_irc_credentials WHERE discord_user_id='1'")[0]
+                monitor = Monitor(sql, credential, decrypt_password('test', credential))
+                sock = MagicMock()
+                sock.recv.return_value = b':cho.ppy.sh 001 test_bot :Welcome\r\n'
+                with patch('app.services.osu.socket.create_connection', return_value=sock):
+                    monitor.run_connected()
+                self.assertTrue(client.get('/api/osu/account/irc').json['irc']['verified'])
                 self.assertEqual(client.post('/api/osu/rooms', json=room, headers=headers).status_code, 201)
                 self.assertEqual(client.post('/api/osu/rooms', json={**room, 'id': 'https://osu.ppy.sh/mp/123'}, headers=headers).status_code, 409)
                 self.assertEqual(client.post('/api/osu/rooms', json={**room, 'id': 'https://example.com/mp/123'}, headers=headers).status_code, 400)
@@ -35,13 +56,9 @@ class OsuTests(unittest.TestCase):
                 self.assertEqual(client.post('/api/osu/rooms/123/playlist', json={'playlist_id': 999}, headers=headers).status_code, 404)
                 self.assertEqual(client.post('/api/osu/rooms/123/playlist', json={'playlist_id': None}, headers=headers).status_code, 200)
                 self.assertIsNone(client.get('/api/osu/rooms/123').json['room']['playlist_id'])
-                with patch.dict('os.environ', {'OSU_IRC_USERNAME': 'test_bot', 'OSU_IRC_PASSWORD': 'test'}):
-                    self.assertEqual(client.post('/api/osu/rooms/123/refresh', json={}, headers=headers).status_code, 200)
-                    self.assertEqual(client.get('/api/osu/rooms/123').json['room']['refresh_pending'], 1)
-                    self.assertEqual(client.post('/api/osu/rooms/refresh', json={}, headers=headers).status_code, 200)
-                sql = app.extensions['sql']
-                monitor = Monitor(sql)
-                monitor.username = 'test_bot'
+                self.assertEqual(client.post('/api/osu/rooms/123/refresh', json={}, headers=headers).status_code, 200)
+                self.assertEqual(client.get('/api/osu/rooms/123').json['room']['refresh_pending'], 1)
+                self.assertEqual(client.post('/api/osu/rooms/refresh', json={}, headers=headers).status_code, 200)
                 with sql.transaction() as tx:
                     monitor.refresh_sent[123] = tx.query('SELECT requested_at FROM osu_room_refresh WHERE room_id=123')[0]['requested_at']
                 with patch.object(monitor, 'send'):
@@ -318,3 +335,149 @@ class OsuTests(unittest.TestCase):
                 updated = tx.query('SELECT active,synced_at FROM osu_rooms WHERE id=1')[0]
                 self.assertEqual(updated['active'], 0)
                 self.assertIsNotNone(updated['synced_at'])
+
+    def test_member_irc_connections_are_verified_encrypted_and_isolated(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = create_app({'TESTING': True, 'SECRET_KEY': 'test-irc-secret',
+                              'SQL_DATABASE_PATH': str(Path(directory) / 'test.db'), 'LOG_DIRECTORY': directory})
+            sql = app.extensions['sql']
+            with sql.transaction(immediate=True) as tx:
+                ensure_schema(tx)
+                ensure_account_schema(tx)
+                for owner, osu_id, username in [('1', 101, 'Host A'), ('2', 202, 'Host B')]:
+                    tx.execute('INSERT INTO member (userId,username,createdAt,lastLoginAt) VALUES (?,?,?,?)',
+                               (owner, username, 1, 1))
+                    tx.execute('INSERT INTO osu_account_links VALUES (?,?,?,NULL,1)', (owner, osu_id, username))
+            client = app.test_client()
+            with client.session_transaction() as session:
+                session['csrf'] = 'test'
+            headers = {'X-CSRF-Token': 'test'}
+            supervisor = MonitorSupervisor(sql, app.config['SECRET_KEY'])
+            with patch('app.api.osu.current_user', return_value={'id': '1', 'name': 'Host A'}) as user:
+                self.assertEqual(client.post('/api/osu/account/irc', json={'password': 'secret-a'}).status_code, 403)
+                self.assertEqual(client.post('/api/osu/account/irc', json={'password': 'bad\r\nJOIN #mp_9'}, headers=headers).status_code, 400)
+                first = client.post('/api/osu/account/irc', json={'password': 'secret-a'}, headers=headers)
+                self.assertEqual(first.status_code, 200)
+                self.assertNotIn('secret-a', first.get_data(as_text=True))
+                self.assertNotIn('encrypted_password', first.get_data(as_text=True))
+                user.return_value = {'id': '2', 'name': 'Host B'}
+                self.assertEqual(client.post('/api/osu/account/irc', json={'password': 'secret-b'}, headers=headers).status_code, 200)
+                pending = {row['discord_user_id']: row for row in supervisor.desired_credentials()}
+                self.assertEqual(set(pending), {'1', '2'})
+                monitors = {}
+                for owner, password, username in [('1', 'secret-a', 'Host_A'), ('2', 'secret-b', 'Host_B')]:
+                    credential = pending[owner]
+                    self.assertNotIn(password.encode(), credential['encrypted_password'])
+                    self.assertEqual(decrypt_password(app.config['SECRET_KEY'], credential), password)
+                    monitor = Monitor(sql, credential, password)
+                    monitors[owner] = monitor
+                    sock = MagicMock()
+                    sock.recv.return_value = f':cho.ppy.sh 001 {username} :Welcome\r\n'.encode()
+                    with patch('app.services.osu.socket.create_connection', return_value=sock):
+                        monitor.run_connected()
+                    sock.sendall.assert_any_call(f'PASS {password}\r\n'.encode())
+                    sock.sendall.assert_any_call(f'NICK {username}\r\n'.encode())
+                self.assertEqual(supervisor.desired_credentials(), [])
+
+                self.assertEqual(client.post('/api/osu/rooms', json={'id': 456, 'name': 'B room'}, headers=headers).status_code, 201)
+                self.assertEqual(client.post('/api/osu/rooms/456/stop', json={}, headers={}).status_code, 403)
+                user.return_value = {'id': '1', 'name': 'Host A'}
+                self.assertEqual(client.post('/api/osu/rooms', json={'id':123, 'name':'A room'}, headers=headers).status_code, 201)
+                self.assertEqual(client.post('/api/osu/rooms/456/random', json={}, headers=headers).status_code, 403)
+                self.assertEqual(client.post('/api/osu/rooms/456/playlist', json={'playlist_id': None}, headers=headers).status_code, 403)
+                self.assertEqual(client.post('/api/osu/rooms/456/stop', json={}, headers=headers).status_code, 403)
+                overview = client.get('/api/osu').json
+                self.assertEqual(overview['irc']['username'], 'Host_A')
+                self.assertEqual({room['id']: room['can_manage'] for room in overview['rooms']}, {123: True, 456: False})
+                self.assertEqual({row['discord_user_id'] for row in supervisor.desired_credentials()}, {'1','2'})
+                with sql.transaction() as tx:
+                    self.assertEqual([room['id'] for room in monitors['1'].owned_rooms(tx)], [123])
+                    self.assertEqual([room['id'] for room in monitors['2'].owned_rooms(tx)], [456])
+                # Exercise the real socket loop and ensure each login joins only its own room.
+                for owner, username, rid, other in [('1', 'Host_A', 123, 456), ('2', 'Host_B', 456, 123)]:
+                    sock = MagicMock()
+                    sock.recv.side_effect = [
+                        f':cho.ppy.sh 001 {username} :Welcome\r\n'.encode(),
+                        f':{username}!x JOIN :#mp_{rid}\r\n'.encode(),
+                        f':BanchoBot!x PRIVMSG #mp_{rid} :Room name: Room\r\n:BanchoBot!x PRIVMSG #mp_{rid} :Players: 0\r\n'.encode(),
+                        ConnectionError(),
+                    ]
+                    with patch('app.services.osu.socket.create_connection', return_value=sock), patch.dict(
+                            'os.environ', {'OSU_CLIENT_ID': '', 'OSU_CLIENT_SECRET': ''}):
+                        with self.assertRaises(ConnectionError):
+                            monitors[owner].run_connected()
+                    sent = [call.args[0] for call in sock.sendall.call_args_list]
+                    self.assertIn(f'JOIN #mp_{rid}\r\n'.encode(), sent)
+                    self.assertNotIn(f'JOIN #mp_{other}\r\n'.encode(), sent)
+                with patch.object(monitors['1'], 'send') as send:
+                    monitors['1'].handle(':Host_A!x JOIN :#mp_456')
+                    self.assertFalse(monitors['1'].choose_random_map(456))
+                    send.assert_not_called()
+
+                # Replacing credentials invalidates the previous connection generation.
+                with patch('app.services.osu.threading.Thread') as create_thread:
+                    create_thread.side_effect = lambda **kwargs: MagicMock()
+                    supervisor.reconcile()
+                    self.assertEqual(set(supervisor.workers), {'1', '2'})
+                    first_monitor, first_thread = supervisor.workers['1']
+                    second_monitor, _ = supervisor.workers['2']
+                    self.assertEqual((first_monitor.username, second_monitor.username), ('Host_A', 'Host_B'))
+                    self.assertEqual(create_thread.call_count, 2)
+                    self.assertEqual(client.post('/api/osu/account/irc', json={'password': 'new-secret-a'}, headers=headers).status_code, 200)
+                    supervisor.reconcile()
+                    self.assertTrue(first_monitor.stop_event.is_set())
+                    self.assertFalse(second_monitor.stop_event.is_set())
+                    self.assertEqual(create_thread.call_count, 2)
+                    first_thread.is_alive.return_value = False
+                    supervisor.reconcile()
+                    self.assertEqual(create_thread.call_count, 3)
+                    self.assertNotEqual(supervisor.workers['1'][0].revision, first_monitor.revision)
+                    self.assertIs(supervisor.workers['2'][0], second_monitor)
+                with sql.transaction() as tx:
+                    self.assertFalse(monitors['1'].current(tx))
+                    self.assertTrue(monitors['2'].current(tx))
+                self.assertEqual(client.post('/api/osu/rooms', json={'id': 789, 'name': 'Pending'}, headers=headers).status_code, 403)
+                self.assertEqual(client.post('/api/osu/account/irc', json={'password': None}, headers=headers).status_code, 200)
+                self.assertIsNone(client.get('/api/osu/account/irc').json['irc'])
+                self.assertEqual([room['id'] for room in client.get('/api/osu').json['rooms']], [456])
+                self.assertEqual({row['discord_user_id'] for row in supervisor.desired_credentials()}, {'2'})
+
+    def test_wrong_irc_password_does_not_enable_room_creation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = create_app({'TESTING': True, 'SECRET_KEY': 'test',
+                              'SQL_DATABASE_PATH': str(Path(directory) / 'test.db'), 'LOG_DIRECTORY': directory})
+            sql = app.extensions['sql']
+            with sql.transaction(immediate=True) as tx:
+                ensure_schema(tx)
+                ensure_account_schema(tx)
+                tx.execute("INSERT INTO member (userId,username,createdAt,lastLoginAt) VALUES ('1','Host',1,1)")
+                tx.execute("INSERT INTO osu_account_links VALUES ('1',101,'Host',NULL,1)")
+                save_irc(tx, '1', {'osu_user_id': 101, 'osu_username': 'Host'}, 'invalid', 'test')
+                credential = tx.query('SELECT * FROM osu_irc_credentials')[0]
+            monitor = Monitor(sql, credential, 'invalid')
+            sock = MagicMock()
+            sock.recv.return_value = b':cho.ppy.sh 464 Host :Bad Authentication Token\r\n'
+            with patch('app.services.osu.socket.create_connection', return_value=sock):
+                monitor.run()
+            with sql.transaction() as tx:
+                self.assertEqual(tx.query('SELECT status,verified_at FROM osu_irc_credentials'),
+                                 [{'status': 'invalid', 'verified_at': None}])
+            self.assertEqual(MonitorSupervisor(sql, 'test').desired_credentials(), [])
+
+    def test_legacy_room_migration_keeps_scores_and_retires_global_monitor(self):
+        with tempfile.TemporaryDirectory() as directory:
+            sql = SQLManager(str(Path(directory) / 'legacy.db'))
+            with sql.transaction(immediate=True) as tx:
+                tx.execute("""CREATE TABLE osu_rooms (
+                    id INTEGER PRIMARY KEY, name TEXT NOT NULL, playlist_id INTEGER,
+                    active INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT '監聽中',
+                    players TEXT NOT NULL DEFAULT '[]', beatmap_id INTEGER, random_pending INTEGER NOT NULL DEFAULT 0,
+                    synced_at INTEGER, started_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
+                tx.execute("INSERT INTO osu_rooms (id,name,random_pending) VALUES (123,'Legacy',1)")
+                ensure_schema(tx)
+                self.assertEqual(tx.query('SELECT active,owner_id,random_pending FROM osu_rooms'),
+                                 [{'active': 0, 'owner_id': None, 'random_pending': 0}])
+                tx.execute("""INSERT INTO osu_scores (room_id,game_id,user_id,username,beatmap_id,title,played_at,score,statistics)
+                    VALUES (123,1,1,'Player',42,'Song','2026-01-01T00:00:00Z',100,'{}')""")
+                ensure_schema(tx)
+                self.assertEqual(tx.query('SELECT score FROM osu_scores'), [{'score': 100}])

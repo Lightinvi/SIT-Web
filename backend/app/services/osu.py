@@ -1,4 +1,4 @@
-"""Persistent osu! match records and a single Bancho monitoring worker."""
+"""Persistent osu! records and member-owned Bancho monitoring workers."""
 import fcntl
 import json
 import os
@@ -10,6 +10,8 @@ import threading
 import time
 from pathlib import Path
 from urllib.request import Request, urlopen
+
+from app.services.osu_irc import credential_current, decrypt_password, set_connection_status
 
 
 def ensure_schema(tx):
@@ -31,7 +33,7 @@ def ensure_schema(tx):
             active INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT '等待連線',
             players TEXT NOT NULL DEFAULT '[]', beatmap_id INTEGER,
             random_pending INTEGER NOT NULL DEFAULT 0, synced_at INTEGER,
-            started_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""",
+            started_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, owner_id TEXT, monitor_osu_user_id INTEGER)""",
         """CREATE TABLE IF NOT EXISTS osu_beatmaps (
             id INTEGER PRIMARY KEY, metadata TEXT NOT NULL)""",
         """CREATE TABLE IF NOT EXISTS osu_room_refresh (
@@ -49,6 +51,14 @@ def ensure_schema(tx):
     for column, kind in (('creator_id', 'TEXT'), ('creator_name', 'TEXT'), ('min_stars', 'REAL'), ('max_stars', 'REAL')):
         if column not in playlist_columns:
             tx.execute(f'ALTER TABLE osu_playlists ADD COLUMN {column} {kind}')
+    room_columns = {column['name'] for column in tx.query('PRAGMA table_info(osu_rooms)')}
+    for column, kind in (('owner_id', 'TEXT'), ('monitor_osu_user_id', 'INTEGER')):
+        if column not in room_columns:
+            tx.execute(f'ALTER TABLE osu_rooms ADD COLUMN {column} {kind}')
+    if 'owner_id' not in room_columns:
+        # The old global account did not record a member owner. Keep its scores and retire its monitoring.
+        tx.execute("UPDATE osu_rooms SET active=0,status='請重新建立監聽',random_pending=0 WHERE active=1 AND owner_id IS NULL")
+        tx.execute('DELETE FROM osu_room_refresh WHERE room_id IN (SELECT id FROM osu_rooms WHERE owner_id IS NULL)')
     score_columns = {column['name'] for column in tx.query('PRAGMA table_info(osu_scores)')}
     for column, kind in (('accuracy', 'REAL'), ('max_combo', 'INTEGER')):
         if column not in score_columns:
@@ -149,12 +159,14 @@ def parse_mods(value):
         mods.append(aliases.get(key, mod))
     return mods
 
-def sync_match(sql, api, room, *, existing_only=False):
+def sync_match(sql, api, room, *, existing_only=False, cancel=None):
     """Import completed games or fill missing attributes on already saved scores."""
     path = f"matches/{room['id']}?limit=100"
     pages = []
     cursor = None
     while True:
+        if cancel is not None and cancel.is_set():
+            return
         page = api.get(path)
         pages.append(page)
         events = page['events']
@@ -171,8 +183,16 @@ def sync_match(sql, api, room, *, existing_only=False):
         path = f"matches/{room['id']}?limit=100&before={oldest}"
     users = {u['id']: u['username'] for page in pages for u in page['users']}
     with sql.transaction(immediate=True) as tx:
-        current = tx.query('SELECT active,started_at FROM osu_rooms WHERE id=?', (room['id'],))
-        if not current or bool(current[0]['active']) != (not existing_only) or current[0]['started_at'] != room['started_at']:
+        if cancel is not None and cancel.is_set():
+            return
+        current = tx.query('SELECT active,started_at,owner_id,monitor_osu_user_id FROM osu_rooms WHERE id=?', (room['id'],))
+        if not current:
+            return
+        saved = current[0]
+        if (bool(saved['active']) != (not existing_only)
+                or saved['started_at'] != room['started_at']
+                or saved['owner_id'] != room.get('owner_id')
+                or saved['monitor_osu_user_id'] != room.get('monitor_osu_user_id')):
             return
         for page in reversed(pages):
             for event in page['events']:
@@ -203,13 +223,24 @@ def sync_match(sql, api, room, *, existing_only=False):
                    (int(time.time()), bool(pages[0]['match'].get('end_time')), room['id']))
 
 
+class IrcAuthenticationError(ConnectionError):
+    pass
+
+
 class Monitor:
-    def __init__(self, sql):
+    def __init__(self, sql, credential=None, password=''):
         self.sql = sql
         self.api = OsuAPI()
-        self.username = os.getenv('OSU_IRC_USERNAME', '').replace(' ', '_')
-        self.password = os.getenv('OSU_IRC_PASSWORD', '')
+        credential = credential or {}
+        self.owner_id = credential.get('discord_user_id')
+        self.osu_user_id = credential.get('osu_user_id')
+        self.revision = credential.get('revision')
+        self.username = credential.get('username', '')
+        self.password = password
+        self.stop_event = threading.Event()
+        self.sock = None
         self.joined = set()
+        self.settings_received = set()
         self.slots = {}
         self.player_counts = {}
         self.room_mods = {}
@@ -219,26 +250,78 @@ class Monitor:
     def send(self, message):
         self.sock.sendall((message + '\r\n').encode())
 
+    def current(self, tx):
+        return not self.stop_event.is_set() and credential_current(tx, self.owner_id, self.revision)
+
+    def owned_rooms(self, tx):
+        if not self.current(tx):
+            return []
+        return tx.query('''SELECT r.*,q.requested_at AS refresh_requested_at
+            FROM osu_rooms r LEFT JOIN osu_room_refresh q ON q.room_id=r.id
+            WHERE r.active=1 AND r.owner_id=? AND r.monitor_osu_user_id=?''',
+            (self.owner_id, self.osu_user_id))
+
+    def owns_room(self, tx, room):
+        return self.current(tx) and bool(tx.query(
+            'SELECT 1 FROM osu_rooms WHERE id=? AND active=1 AND owner_id=? AND monitor_osu_user_id=?',
+            (room, self.owner_id, self.osu_user_id)))
+
     def status(self, room, status):
         with self.sql.transaction(immediate=True) as tx:
-            tx.execute('UPDATE osu_rooms SET status=? WHERE id=?', (status, room))
+            if self.owns_room(tx, room):
+                tx.execute('UPDATE osu_rooms SET status=? WHERE id=?', (status, room))
+
+    def connection_status(self, status, *, verified=False, invalid=False, room_status=None):
+        with self.sql.transaction(immediate=True) as tx:
+            if not self.current(tx):
+                return False
+            set_connection_status(tx, self.owner_id, self.revision, status, verified=verified, invalid=invalid)
+            if room_status:
+                tx.execute("UPDATE osu_rooms SET status=?,players='[]',random_pending=0 WHERE active=1 AND owner_id=? AND monitor_osu_user_id=?",
+                           (room_status, self.owner_id, self.osu_user_id))
+            return True
+
+    def stop(self):
+        self.stop_event.set()
+        if self.sock is not None:
+            try:
+                self.sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
 
     def handle(self, line):
         if line.startswith('PING '):
             self.send('PONG ' + line[5:])
+            return
+        kick = re.match(r'^:[^ ]+ KICK #mp_(\d+) (\S+)(?: :.*)?$', line)
+        if kick:
+            if kick[2].lower() == self.username.lower():
+                room = int(kick[1])
+                self.joined.discard(room)
+                self.settings_received.discard(room)
+                self.status(room, '等待加入房間')
             return
         match = re.match(r'^:([^! ]+)(?:![^ ]+)? (\S+) :?(#mp_(\d+))(?: :(.*))?$', line)
         if not match:
             return
         sender, command, channel, room, message = match.groups()
         room = int(room)
+        with self.sql.transaction() as tx:
+            if not self.owns_room(tx, room):
+                return
         if command == 'JOIN' and sender.lower() == self.username.lower():
             self.joined.add(room)
-            self.status(room, '監聽中')
+            self.status(room, '等待房間資料')
             self.send(f'PRIVMSG {channel} :!mp settings')
-        if command in ('PART', 'KICK') and (sender.lower() == self.username.lower() or command == 'KICK'):
+        if command == 'PART' and sender.lower() == self.username.lower():
             self.joined.discard(room)
-        if command != 'PRIVMSG' or sender.lower() != 'banchobot':
+            self.settings_received.discard(room)
+            self.status(room, '等待加入房間')
+        if command != 'PRIVMSG' or sender.lower() != 'banchobot' or message is None:
+            return
+        if re.match(r'^(?:You are not allowed|You do not have permission|You must be (?:the host|a referee))', message, re.IGNORECASE):
+            self.settings_received.discard(room)
+            self.status(room, '房間權限不足')
             return
         if message.startswith('Room name:'):
             self.room_mods[room] = []
@@ -262,13 +345,18 @@ class Monitor:
                                                        mods=combined if global_mods is not None or mods else None))
         if beatmap or slot or message.startswith('Players:'):
             with self.sql.transaction(immediate=True) as tx:
+                if not self.owns_room(tx, room):
+                    return
                 if beatmap:
                     tx.execute('UPDATE osu_rooms SET beatmap_id=? WHERE id=?', (int(beatmap[1]), room))
                 if slot or message.startswith('Players:'):
                     tx.execute('UPDATE osu_rooms SET players=? WHERE id=?', (json.dumps(self.slots.get(room, [])), room))
-                    if room in self.refresh_sent and self.player_counts.get(room) == len(self.slots.get(room, [])):
-                        requested_at = self.refresh_sent.pop(room)
-                        tx.execute('DELETE FROM osu_room_refresh WHERE room_id=? AND requested_at=?', (room, requested_at))
+                    if self.player_counts.get(room) == len(self.slots.get(room, [])):
+                        self.settings_received.add(room)
+                        tx.execute("UPDATE osu_rooms SET status='監聽中' WHERE id=?", (room,))
+                        if room in self.refresh_sent:
+                            requested_at = self.refresh_sent.pop(room)
+                            tx.execute('DELETE FROM osu_room_refresh WHERE room_id=? AND requested_at=?', (room, requested_at))
 
         if beatmap and self.api.configured:
             self.cache_beatmap(int(beatmap[1]))
@@ -288,6 +376,8 @@ class Monitor:
 
     def choose_random_map(self, rid):
         with self.sql.transaction(immediate=True) as tx:
+            if not self.owns_room(tx, rid):
+                return False
             pending = tx.query('SELECT playlist_id,beatmap_id FROM osu_rooms WHERE id=? AND active=1 AND random_pending=1', (rid,))
             if not pending:
                 return False
@@ -301,6 +391,7 @@ class Monitor:
 
     def run_connected(self):
         self.joined.clear()
+        self.settings_received.clear()
         self.refresh_sent.clear()
         self.player_counts.clear()
         self.room_mods.clear()
@@ -308,17 +399,19 @@ class Monitor:
         self.buffer = b''
         self.sock = socket.create_connection(('irc.ppy.sh', 6667), timeout=10)
         with self.sock:
-            self.send('PASS ' + self.password)
-            self.send('NICK ' + self.username)
-            self.send(f'USER {self.username} 0 * :{self.username}')
             self.sock.settimeout(1)
+            with self.sql.transaction(immediate=True) as tx:
+                if not self.current(tx):
+                    return
+                self.send('PASS ' + self.password)
+                self.send('NICK ' + self.username)
+                self.send(f'USER {self.username} 0 * :{self.username}')
             ready = False
             last_poll = {}
             last_score_poll = {}
-            last_backfill = -60
-            backfill_retry = {}
             last_check = 0
-            while True:
+            login_deadline = time.monotonic() + 20
+            while not self.stop_event.is_set():
                 try:
                     chunk = self.sock.recv(65536)
                     if not chunk:
@@ -327,24 +420,47 @@ class Monitor:
                     while b'\n' in self.buffer:
                         raw, self.buffer = self.buffer.split(b'\n', 1)
                         line = raw.decode(errors='replace').rstrip('\r')
-                        if ' 001 ' in line:
-                            ready = True
-                        if ' 464 ' in line or ' 433 ' in line:
+                        numeric = re.match(r'^:\S+ (\d{3}) ', line)
+                        code = numeric[1] if numeric else None
+                        if code == '464' or (not ready and 'bad authentication token' in line.lower()):
+                            raise IrcAuthenticationError()
+                        if code == '433' or line.startswith('ERROR'):
                             raise ConnectionError()
+                        if code in ('403', '471', '473', '474', '475', '482'):
+                            channel = re.search(r'#mp_(\d+)', line)
+                            if channel:
+                                self.status(int(channel[1]), '無法加入房間或房間權限不足')
+                        if code == '001' and not ready:
+                            with self.sql.transaction(immediate=True) as tx:
+                                if not self.current(tx):
+                                    return
+                                rooms = self.owned_rooms(tx)
+                                set_connection_status(tx, self.owner_id, self.revision,
+                                                      'connected' if rooms else 'verified', verified=True)
+                            ready = True
+                            if not rooms:
+                                return
                         self.handle(line)
                 except socket.timeout:
                     pass
                 now = time.monotonic()
+                if not ready and now >= login_deadline:
+                    raise ConnectionError()
                 if not ready or now - last_check < 1:
                     continue
                 last_check = now
                 with self.sql.transaction() as tx:
-                    rooms = tx.query('''SELECT r.*, q.requested_at AS refresh_requested_at
-                        FROM osu_rooms r LEFT JOIN osu_room_refresh q ON q.room_id=r.id WHERE r.active=1''')
+                    if not self.current(tx):
+                        return
+                    rooms = self.owned_rooms(tx)
+                if not rooms:
+                    self.connection_status('verified', verified=True)
+                    return
                 active = {room['id'] for room in rooms}
                 for room in requested - active:
                     self.send(f'PART #mp_{room}')
                     self.joined.discard(room)
+                    self.settings_received.discard(room)
                     last_poll.pop(room, None)
                     last_score_poll.pop(room, None)
                     self.refresh_sent.pop(room, None)
@@ -369,47 +485,131 @@ class Monitor:
                     else:
                         changed = self.choose_random_map(rid) if room['random_pending'] else False
                         if due or changed:
-                            self.status(rid, '監聽中')
                             self.send(f'PRIVMSG #mp_{rid} :!mp settings')
-                    if score_due and not room['random_pending'] and (due or rid not in self.refresh_sent):
+                    if score_due and rid in self.joined and not room['random_pending'] and (due or rid not in self.refresh_sent):
                         last_score_poll[rid] = now
                         try:
-                            sync_match(self.sql, self.api, room)
+                            sync_match(self.sql, self.api, room, cancel=self.stop_event)
                         except (OSError, ValueError, KeyError, TypeError):
-                            self.status(rid, 'IRC 已連線，成績同步失敗' if rid in self.joined else '等待加入房間／成績同步失敗')
-                if self.api.configured and now - last_backfill >= 60:
-                    last_backfill = now
-                    with self.sql.transaction() as tx:
-                        pending = tx.query('''SELECT r.* FROM osu_rooms r WHERE r.active=0 AND r.synced_at IS NULL
-                            AND EXISTS (SELECT 1 FROM osu_scores s WHERE s.room_id=r.id AND s.max_combo IS NULL)
-                            ORDER BY r.id''')
-                    room = next((room for room in pending if backfill_retry.get(room['id'], 0) <= now), None)
-                    if room is not None:
-                        try:
-                            sync_match(self.sql, self.api, room, existing_only=True)
-                            backfill_retry.pop(room['id'], None)
-                        except (OSError, ValueError, KeyError, TypeError):
-                            backfill_retry[room['id']] = now + 300
+                            self.status(rid, 'IRC 已連線，成績同步失敗' if rid in self.settings_received else '等待房間資料／成績同步失敗')
+
+    def run(self):
+        while not self.stop_event.is_set():
+            try:
+                with self.sql.transaction() as tx:
+                    if not self.current(tx):
+                        return
+                    if not self.owned_rooms(tx) and tx.query(
+                            'SELECT 1 FROM osu_irc_credentials WHERE discord_user_id=? AND revision=? AND verified_at IS NOT NULL',
+                            (self.owner_id, self.revision)):
+                        return
+                self.run_connected()
+                return
+            except IrcAuthenticationError:
+                self.connection_status('invalid', invalid=True, room_status='IRC 驗證失敗')
+                return
+            except (OSError, ValueError, sqlite3.Error):
+                if self.stop_event.is_set():
+                    return
+                if not self.connection_status('offline', room_status='IRC 斷線，等待重連'):
+                    return
+                self.stop_event.wait(15)
+
+
+def backfill_closed_rooms(sql):
+    """Keep historical score enrichment single-instance across all account connections."""
+    api = OsuAPI()
+    retry = {}
+    while True:
+        now = time.monotonic()
+        if api.configured:
+            try:
+                with sql.transaction() as tx:
+                    pending = tx.query('''SELECT r.* FROM osu_rooms r WHERE r.active=0 AND r.synced_at IS NULL
+                        AND EXISTS (SELECT 1 FROM osu_scores s WHERE s.room_id=r.id AND s.max_combo IS NULL)
+                        ORDER BY r.id''')
+                room = next((room for room in pending if retry.get(room['id'], 0) <= now), None)
+                if room is not None:
+                    try:
+                        sync_match(sql, api, room, existing_only=True)
+                        retry.pop(room['id'], None)
+                    except (OSError, ValueError, KeyError, TypeError):
+                        retry[room['id']] = now + 300
+            except sqlite3.Error:
+                pass
+        time.sleep(60)
+
+
+class MonitorSupervisor:
+    def __init__(self, sql, secret):
+        self.sql = sql
+        self.secret = secret
+        self.workers = {}
+
+    def desired_credentials(self):
+        with self.sql.transaction(immediate=True) as tx:
+            # Credentials removed outside the osu API must not retain an active monitor.
+            tx.execute("""UPDATE osu_rooms SET active=0,status='IRC 關聯已解除',random_pending=0
+                WHERE active=1 AND NOT EXISTS (
+                    SELECT 1 FROM osu_irc_credentials c WHERE c.discord_user_id=osu_rooms.owner_id
+                    AND c.osu_user_id=osu_rooms.monitor_osu_user_id)""")
+            tx.execute('DELETE FROM osu_room_refresh WHERE room_id IN (SELECT id FROM osu_rooms WHERE active=0)')
+            return tx.query("""SELECT c.* FROM osu_irc_credentials c
+                JOIN osu_account_links a ON a.discord_user_id=c.discord_user_id AND a.osu_user_id=c.osu_user_id
+                WHERE c.status NOT IN ('invalid','key_error') AND (c.verified_at IS NULL OR EXISTS (
+                    SELECT 1 FROM osu_rooms r WHERE r.active=1 AND r.owner_id=c.discord_user_id
+                    AND r.monitor_osu_user_id=c.osu_user_id))""")
+
+    def reconcile(self):
+        desired = {credential['discord_user_id']: credential for credential in self.desired_credentials()}
+        for owner, (monitor, thread) in list(self.workers.items()):
+            credential = desired.get(owner)
+            if credential is None or credential['revision'] != monitor.revision:
+                monitor.stop()
+                if credential is None:
+                    with self.sql.transaction(immediate=True) as tx:
+                        tx.execute("""UPDATE osu_irc_credentials SET status='verified'
+                            WHERE discord_user_id=? AND revision=? AND status IN ('connected','offline') AND verified_at IS NOT NULL""",
+                            (owner, monitor.revision))
+            if not thread.is_alive():
+                del self.workers[owner]
+        for owner, credential in desired.items():
+            if owner in self.workers:
+                continue
+            try:
+                password = decrypt_password(self.secret, credential)
+            except ValueError:
+                with self.sql.transaction(immediate=True) as tx:
+                    if credential_current(tx, owner, credential['revision']):
+                        set_connection_status(tx, owner, credential['revision'], 'key_error', invalid=True)
+                        tx.execute("UPDATE osu_rooms SET status='IRC 憑證無法解密',random_pending=0 WHERE owner_id=? AND active=1", (owner,))
+                continue
+            monitor = Monitor(self.sql, credential, password)
+            thread = threading.Thread(target=monitor.run, daemon=True, name='osu-irc-member')
+            self.workers[owner] = (monitor, thread)
+            thread.start()
 
     def run(self, lock_path):
+        from app.services.osu_accounts import ensure_account_schema
+
         Path(lock_path).parent.mkdir(parents=True, exist_ok=True)
         with open(lock_path, 'a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             with self.sql.transaction(immediate=True) as tx:
                 ensure_schema(tx)
+                ensure_account_schema(tx)
+                tx.execute("UPDATE osu_irc_credentials SET status='verified' WHERE status='connected'")
+                tx.execute("UPDATE osu_rooms SET status='等待 IRC 連線',players='[]',random_pending=0 WHERE active=1")
+            threading.Thread(target=backfill_closed_rooms, args=(self.sql,), daemon=True, name='osu-score-backfill').start()
             while True:
                 try:
-                    with self.sql.transaction(immediate=True) as tx:
-                        tx.execute("UPDATE osu_rooms SET status='等待 IRC 連線',players='[]' WHERE active=1")
-                    self.run_connected()
-                except (OSError, ValueError, sqlite3.Error):
-                    with self.sql.transaction(immediate=True) as tx:
-                        tx.execute("UPDATE osu_rooms SET status='IRC 斷線，等待重連' WHERE active=1")
-                    time.sleep(15)
+                    self.reconcile()
+                except sqlite3.Error:
+                    pass
+                time.sleep(1)
 
 
 def start_monitor(app):
-    monitor = Monitor(app.extensions['sql'])
-    if monitor.username and monitor.password:
-        threading.Thread(target=monitor.run, args=(app.config['SQL_DATABASE_PATH'] + '.osu.lock',),
-                         daemon=True, name='osu-monitor').start()
+    supervisor = MonitorSupervisor(app.extensions['sql'], app.config['SECRET_KEY'])
+    threading.Thread(target=supervisor.run, args=(app.config['SQL_DATABASE_PATH'] + '.osu.lock',),
+                     daemon=True, name='osu-monitor').start()

@@ -1,7 +1,6 @@
 """Authenticated osu! room, playlist, and play history endpoints."""
 import json
 import math
-import os
 import re
 import secrets
 import sqlite3
@@ -13,6 +12,7 @@ from app.api.admin import authorize_web_admin
 from app.models.member import ensure_member_schema
 from app.services.osu import OsuAPI, beatmap_id, ensure_schema, map_title, store_beatmap
 from app.services.osu_accounts import OsuAccountError, account_link, ensure_account_schema, set_account
+from app.services.osu_irc import irc_status, remove_irc, save_irc
 
 osu_bp = Blueprint('osu', __name__)
 
@@ -147,11 +147,16 @@ def playlist_members():
 def overview():
     with transaction() as tx:
         ensure_schema(tx)
-        rooms = tx.query('SELECT r.*, q.requested_at IS NOT NULL AS refresh_pending FROM osu_rooms r LEFT JOIN osu_room_refresh q ON q.room_id=r.id WHERE r.active=1 ORDER BY r.id')
+        ensure_account_schema(tx)
+        rooms = tx.query('''SELECT r.*, q.requested_at IS NOT NULL AS refresh_pending,
+            COALESCE(m.displayName,m.username) AS owner_name FROM osu_rooms r
+            LEFT JOIN osu_room_refresh q ON q.room_id=r.id LEFT JOIN member m ON m.userId=r.owner_id
+            WHERE r.active=1 ORDER BY r.id''')
         for room in rooms:
             room['players'] = json.loads(room['players'])
-        ensure_account_schema(tx)
+            room['can_manage'] = room['owner_id'] == str(g.osu_user['id'])
         linked_account = account_link(tx, str(g.osu_user['id']))
+        linked_irc = irc_status(tx, str(g.osu_user['id']))
         playlists = tx.query('''SELECT p.*, COALESCE(m.displayName,m.username,p.creator_name) AS creator
             FROM osu_playlists p LEFT JOIN member m ON m.userId=p.creator_id ORDER BY p.id''')
         editors = tx.query('''SELECT e.playlist_id, e.user_id AS userId, m.username, m.displayName
@@ -173,7 +178,7 @@ def overview():
                     entry['title'] = f"{metadata.get('artist') or ''} - {metadata['title']} [{metadata.get('version') or ''}]"
         players = tx.query('SELECT user_id, MAX(username) AS username, COUNT(*) AS plays FROM osu_scores GROUP BY user_id ORDER BY username')
     return jsonify(rooms=rooms, playlists=playlists, players=players, account=linked_account, csrfToken=session.get('csrf', ''),
-                   ircConfigured=bool(os.getenv('OSU_IRC_USERNAME') and os.getenv('OSU_IRC_PASSWORD')),
+                   irc=linked_irc, ircConfigured=bool(linked_irc and linked_irc['verified']),
                    apiConfigured=OsuAPI().configured)
 
 
@@ -194,6 +199,41 @@ def update_own_account():
     return jsonify(account=linked)
 
 
+@osu_bp.get('/account/irc')
+def own_irc():
+    with transaction() as tx:
+        ensure_account_schema(tx)
+        return jsonify(irc=irc_status(tx, g.osu_user['id']))
+
+
+@osu_bp.post('/account/irc')
+def update_own_irc():
+    data = payload()
+    if 'password' not in data:
+        raise ValueError('請提供 IRC 密碼')
+    with transaction() as tx:
+        ensure_schema(tx)
+        ensure_account_schema(tx)
+        owner_id = str(g.osu_user['id'])
+        account = account_link(tx, owner_id)
+        if data['password'] is None:
+            remove_irc(tx, owner_id)
+            return jsonify(irc=None)
+        if account is None:
+            return jsonify(error='請先關聯 osu! 帳號'), 403
+        linked = save_irc(tx, owner_id, account, data['password'], current_app.config['SECRET_KEY'])
+    return jsonify(irc=linked)
+
+
+def owned_room(tx, rid, *, active=True):
+    rows = tx.query('SELECT * FROM osu_rooms WHERE id=?' + (' AND active=1' if active else ''), (rid,))
+    if not rows:
+        raise OsuAccountError('監聽房間不存在', 404)
+    if rows[0]['owner_id'] != str(g.osu_user['id']):
+        raise OsuAccountError('只有房間建立者可操作其 IRC 連線', 403)
+    return rows[0]
+
+
 @osu_bp.post('/rooms')
 def add_room():
     data = payload()
@@ -205,10 +245,17 @@ def add_room():
         playlist = positive(playlist)
     with transaction() as tx:
         ensure_schema(tx)
-        result = tx.execute("""INSERT INTO osu_rooms (id,name,playlist_id) VALUES (?,?,?)
+        ensure_account_schema(tx)
+        owner_id = str(g.osu_user['id'])
+        account = account_link(tx, owner_id)
+        linked_irc = irc_status(tx, owner_id)
+        if account is None or not linked_irc or not linked_irc['verified']:
+            return jsonify(error='建立監聽前請先完成 osu! 與 IRC 帳號關聯及驗證'), 403
+        result = tx.execute("""INSERT INTO osu_rooms (id,name,playlist_id,owner_id,monitor_osu_user_id) VALUES (?,?,?,?,?)
             ON CONFLICT(id) DO UPDATE SET name=excluded.name, playlist_id=excluded.playlist_id,
+            owner_id=excluded.owner_id,monitor_osu_user_id=excluded.monitor_osu_user_id,
             active=1,status='等待連線',players='[]',beatmap_id=NULL,random_pending=0,
-            started_at=CURRENT_TIMESTAMP,synced_at=NULL WHERE osu_rooms.active=0""", (rid, name(data), playlist))
+            started_at=CURRENT_TIMESTAMP,synced_at=NULL WHERE osu_rooms.active=0""", (rid, name(data), playlist, owner_id, account['osu_user_id']))
     if not result['rowcount']:
         return jsonify(error='此房間已在監聽清單中'), 409
     return jsonify(id=rid), 201
@@ -218,11 +265,15 @@ def add_room():
 def room_detail(rid):
     with transaction() as tx:
         ensure_schema(tx)
-        rows = tx.query('SELECT r.*, q.requested_at IS NOT NULL AS refresh_pending FROM osu_rooms r LEFT JOIN osu_room_refresh q ON q.room_id=r.id WHERE r.id=?', (rid,))
+        ensure_account_schema(tx)
+        rows = tx.query('''SELECT r.*,q.requested_at IS NOT NULL AS refresh_pending,
+            COALESCE(m.displayName,m.username) AS owner_name FROM osu_rooms r
+            LEFT JOIN osu_room_refresh q ON q.room_id=r.id LEFT JOIN member m ON m.userId=r.owner_id WHERE r.id=?''', (rid,))
         if not rows:
             return jsonify(error='房間不存在'), 404
         room = rows[0]
         room['players'] = json.loads(room['players'])
+        room['can_manage'] = room['owner_id'] == str(g.osu_user['id']) and bool(room['active'])
         history = scores(tx, 'WHERE room_id=?', (rid,))
         best = tx.query('SELECT user_id, MAX(score) AS score FROM osu_scores WHERE beatmap_id=? GROUP BY user_id', (room['beatmap_id'],))
         maps = tx.query('SELECT metadata FROM osu_beatmaps WHERE id=?', (room['beatmap_id'],))
@@ -240,6 +291,7 @@ def change_playlist(rid):
         playlist = positive(playlist)
     with transaction() as tx:
         ensure_schema(tx)
+        owned_room(tx, rid)
         if playlist is not None and not tx.query('SELECT id FROM osu_playlists WHERE id=?', (playlist,)):
             return jsonify(error='歌曲清單不存在'), 404
         result = tx.execute('UPDATE osu_rooms SET playlist_id=?, random_pending=0 WHERE id=? AND active=1', (playlist, rid))
@@ -251,13 +303,15 @@ def change_playlist(rid):
 @osu_bp.post('/rooms/refresh')
 @osu_bp.post('/rooms/<int:rid>/refresh')
 def refresh_rooms(rid=None):
-    if not os.getenv('OSU_IRC_USERNAME') or not os.getenv('OSU_IRC_PASSWORD'):
-        return jsonify(error='尚未設定 IRC 憑證'), 503
     with transaction() as tx:
         ensure_schema(tx)
-        rooms = tx.query('SELECT id FROM osu_rooms WHERE active=1' + (' AND id=?' if rid is not None else ''), (rid,) if rid is not None else ())
+        ensure_account_schema(tx)
+        rooms = tx.query('''SELECT r.id FROM osu_rooms r JOIN osu_irc_credentials c
+            ON c.discord_user_id=r.owner_id AND c.osu_user_id=r.monitor_osu_user_id
+            WHERE r.active=1 AND c.verified_at IS NOT NULL AND c.status NOT IN ('invalid','key_error')'''
+            + (' AND r.id=?' if rid is not None else ''), (rid,) if rid is not None else ())
         if rid is not None and not rooms:
-            return jsonify(error='監聽房間不存在'), 404
+            return jsonify(error='房間尚未完成 IRC 關聯或監聽已停止'), 404
         requested_at = time.time()
         for room in rooms:
             tx.execute('INSERT OR IGNORE INTO osu_room_refresh VALUES (?,?)', (room['id'], requested_at))
@@ -268,14 +322,12 @@ def refresh_rooms(rid=None):
 def random_map(rid):
     with transaction() as tx:
         ensure_schema(tx)
-        rows = tx.query('SELECT * FROM osu_rooms WHERE id=? AND active=1', (rid,))
-        if not rows:
-            return jsonify(error='房間不存在'), 404
-        if not rows[0]['status'].startswith('監聽中') and not rows[0]['status'].startswith('IRC 已連線'):
+        room = owned_room(tx, rid)
+        if not room['status'].startswith('監聽中') and not room['status'].startswith('IRC 已連線'):
             raise ValueError('房間尚未連線')
-        if not tx.query('SELECT beatmap_id FROM osu_maps WHERE playlist_id=?', (rows[0]['playlist_id'],)):
+        if not tx.query('SELECT beatmap_id FROM osu_maps WHERE playlist_id=?', (room['playlist_id'],)):
             raise ValueError('歌曲清單沒有歌曲')
-        if rows[0]['random_pending']:
+        if room['random_pending']:
             return jsonify(error='房間已有選歌請求，請稍後再試'), 409
         tx.execute('UPDATE osu_rooms SET random_pending=1 WHERE id=?', (rid,))
         tx.execute('''INSERT INTO osu_room_refresh VALUES (?,?)
@@ -287,6 +339,7 @@ def random_map(rid):
 def stop_room(rid):
     with transaction() as tx:
         ensure_schema(tx)
+        owned_room(tx, rid, active=False)
         tx.execute("UPDATE osu_rooms SET active=0,status='已停止',random_pending=0 WHERE id=?", (rid,))
         tx.execute('DELETE FROM osu_room_refresh WHERE room_id=?', (rid,))
     return jsonify(ok=True)
