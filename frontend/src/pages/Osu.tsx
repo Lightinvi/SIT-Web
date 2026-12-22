@@ -535,26 +535,27 @@ function AccountLink({ data, busy, mutate, error }: { data: Overview; busy: bool
 
 type RankedPlayer = {
   user_id: number; username: string; total_score: number; average_accuracy: number | null; plays: number; accuracy_plays: number
+  pp: number | null; global_rank: number | null; country_rank: number | null
 }
 type RankedMap = { beatmap_id: number; title: string; stars: number | null }
 type RankedPlay = { user_id: number; username: string; score: number; accuracy: number | null }
 type RankingData = { players: RankedPlayer[]; maps: RankedMap[] }
 type MapRankingData = { scores: RankedPlay[]; accuracies: RankedPlay[] }
-type RankingRow = { user_id: number; username: string; value: number; detail: string }
+type RankingRow = { user_id: number; username: string; value: number; detail: string; extraDetail?: string }
 
-function RankingTable({ title, valueLabel, detailLabel, rows, format }: {
-  title: string; valueLabel: string; detailLabel: string; rows: RankingRow[]; format: (value: number) => string
+function RankingTable({ title, valueLabel, detailLabel, extraDetailLabel, fullWidth = false, rows, format }: {
+  title: string; valueLabel: string; detailLabel: string; extraDetailLabel?: string; fullWidth?: boolean; rows: RankingRow[]; format: (value: number) => string
 }) {
   const visible = useLazyList(rows, title, 10)
   let rank = 0
-  return <section className="osu-ranking-panel">
+  return <section className={`osu-ranking-panel${fullWidth ? " osu-ranking-full-width" : ""}`}>
     <h3>{title}</h3>
-    <div className="osu-table osu-ranking-table" tabIndex={rows.length > 5 ? 0 : undefined} aria-label={title}><table><thead><tr><th>排名</th><th>玩家</th><th>{valueLabel}</th><th>{detailLabel}</th></tr></thead><tbody>
+    <div className="osu-table osu-ranking-table" tabIndex={rows.length > 5 ? 0 : undefined} aria-label={title}><table><thead><tr><th>排名</th><th>玩家</th><th>{valueLabel}</th><th>{detailLabel}</th>{extraDetailLabel && <th>{extraDetailLabel}</th>}</tr></thead><tbody>
       {visible.items.map((row, index) => {
         if (index === 0 || row.value !== rows[index - 1].value) rank = index + 1
-        return <tr key={row.user_id}><td>{rank}</td><td><Link to={`/osu/records/${row.user_id}`}>{row.username}</Link></td><td><strong>{format(row.value)}</strong></td><td>{row.detail}</td></tr>
+        return <tr key={row.user_id}><td>{rank}</td><td><Link to={`/osu/records/${row.user_id}`}>{row.username}</Link></td><td><strong>{format(row.value)}</strong></td><td>{row.detail}</td>{extraDetailLabel && <td>{row.extraDetail ?? "—"}</td>}</tr>
       })}
-      {visible.more && <tr className="osu-lazy-marker" ref={visible.marker} aria-hidden="true"><td colSpan={4} /></tr>}
+      {visible.more && <tr className="osu-lazy-marker" ref={visible.marker} aria-hidden="true"><td colSpan={extraDetailLabel ? 5 : 4} /></tr>}
     </tbody></table>{!rows.length && <p>暫無排行紀錄</p>}</div>
   </section>
 }
@@ -601,6 +602,11 @@ function Rankings({ revision, remaining, busy, refresh }: {
   const averageRows = players.filter(player => player.average_accuracy != null).map(player => ({
     user_id: player.user_id, username: player.username, value: player.average_accuracy!, detail: number(player.accuracy_plays),
   })).sort((a, b) => b.value - a.value || a.user_id - b.user_id)
+  const ppRows = players.filter(player => player.pp != null).map(player => ({
+    user_id: player.user_id, username: player.username, value: player.pp!,
+    detail: player.global_rank == null ? '—' : '#' + number(player.global_rank),
+    extraDetail: player.country_rank == null ? '—' : '#' + number(player.country_rank),
+  })).sort((a, b) => b.value - a.value || a.user_id - b.user_id)
   const scoreRows = (mapResult?.scores ?? []).map(play => ({ user_id: play.user_id, username: play.username, value: play.score, detail: accuracyText(play.accuracy) }))
   const accuracyRows = (mapResult?.accuracies ?? []).filter(play => play.accuracy != null).map(play => ({
     user_id: play.user_id, username: play.username, value: play.accuracy!, detail: number(play.score),
@@ -613,8 +619,9 @@ function Rankings({ revision, remaining, busy, refresh }: {
     {data && <>
       <h3>玩家排行</h3>
       <div className="osu-ranking-grid">
-        <RankingTable title="總分數排行" valueLabel="累積分數" detailLabel="遊玩場次" rows={totalRows} format={cumulativeScore} />
+        <RankingTable title="總分數排行" valueLabel="累積分數" detailLabel="紀錄場次" rows={totalRows} format={cumulativeScore} />
         <RankingTable title="平均準確度排行" valueLabel="平均準確度" detailLabel="紀錄場次" rows={averageRows} format={accuracyText} />
+        <RankingTable title="PP 排行（osu!）" valueLabel="PP" detailLabel="全球排名" extraDetailLabel="國內排名" fullWidth rows={ppRows} format={value => number(Number(value.toFixed(2)))} />
       </div>
       <h3>圖譜排行</h3>
       <div className="osu-ranking-map-picker">
@@ -643,6 +650,7 @@ function Rankings({ revision, remaining, busy, refresh }: {
 type PlayerSummary = {
   plays: number; total_score: number; average_accuracy: number | null
   count_300: number; count_100: number; count_50: number; count_miss: number
+  global_rank: number | null; country_rank: number | null; pp: number | null
 }
 type PlayerHistoryPage = { scores: Score[]; summary: PlayerSummary | null; nextOffset: number | null }
 type PlayerSync = { status: 'running' | 'done' | 'error'; error: string | null }
@@ -757,20 +765,24 @@ function Records({ data }: { data: Overview }) {
   }, [selectedId, nextOffset, modeQuery])
 
   const stats = [
-    ['遊玩次數', number(summary?.plays ?? 0)],
+    ['紀錄次數', number(summary?.plays ?? 0)],
+    ['全球排名', summary?.global_rank == null ? '—' : '#' + number(summary.global_rank)],
+    ['國內排名', summary?.country_rank == null ? '—' : '#' + number(summary.country_rank)],
+    ['PP', summary?.pp == null ? '—' : number(Number(summary.pp.toFixed(2)))],
     ['累積分數', cumulativeScore(summary?.total_score ?? 0)],
     ['平均準確度', accuracyText(summary?.average_accuracy)],
     ['300', number(summary?.count_300 ?? 0)],
     ['100', number(summary?.count_100 ?? 0)],
     ['50', number(summary?.count_50 ?? 0)],
-    ['Miss', number(summary?.count_miss ?? 0)],
+    ['MISS', number(summary?.count_miss ?? 0)],
   ]
   return <><h2>玩家紀錄</h2><label>選擇玩家<select value={selectedId} onChange={event => navigate('/osu/records/' + event.target.value)}>
     {linkedId == null && <option value="">請選擇</option>}
     {selectedId && !players.some(player => String(player.user_id) === selectedId) && <option value={selectedId}>#{selectedId}</option>}
     {players.map(player => <option value={player.user_id} key={player.user_id}>{player.username}</option>)}</select></label>
     {error && <p role="alert">{error}</p>}
-    {selectedId && <><div className="osu-stats">{stats.map(([label, value]) => <div key={label}><span>{label}</span><strong>{value}</strong></div>)}</div>
+    {selectedId && <><div className="osu-stats osu-player-overview">{stats.slice(0, 4).map(([label, value]) => <div key={label}><span>{label}</span><strong>{value}</strong></div>)}</div>
+      <div className="osu-stats osu-player-totals">{stats.slice(4).map(([label, value]) => <div key={label}><span>{label}</span><strong>{value}</strong></div>)}</div>
       <div className="osu-heading"><h3>近期遊玩圖譜與歷史成績</h3>
         <div className="osu-history-mode-filter"><Select isClearable className="osu-member-select" classNamePrefix="osu-member"
           aria-label="遊玩模式" placeholder="所有模式" options={modeOptions}

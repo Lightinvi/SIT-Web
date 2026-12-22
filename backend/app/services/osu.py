@@ -77,6 +77,10 @@ def ensure_schema(tx):
             api_score_id TEXT, legacy_score_id TEXT)""",
         "CREATE INDEX IF NOT EXISTS osu_profile_scores_user_map ON osu_profile_scores (user_id,beatmap_id)",
         "CREATE INDEX IF NOT EXISTS osu_profile_scores_map_user ON osu_profile_scores (beatmap_id,user_id)",
+        """CREATE TABLE IF NOT EXISTS osu_player_statistics (
+            user_id INTEGER NOT NULL, mode TEXT NOT NULL,
+            global_rank INTEGER, country_rank INTEGER, pp REAL,
+            PRIMARY KEY (user_id,mode))""",
         """CREATE TABLE IF NOT EXISTS osu_player_sync (
             user_id INTEGER PRIMARY KEY, token TEXT NOT NULL, status TEXT NOT NULL,
             started_at INTEGER NOT NULL, finished_at INTEGER, error TEXT)""",

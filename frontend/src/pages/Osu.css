@@ -103,6 +103,7 @@
 .osu-playlist-card:focus-visible { outline: 2px solid #a33e71; outline-offset: 3px; }
 .osu-ranking-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin: 12px 0 28px; }
 .osu-ranking-panel { padding: 16px; border: 1px solid #d7dfdf; border-radius: 8px; background: white; min-width: 0; }
+.osu-ranking-full-width { grid-column: 1 / -1; }
 .osu-ranking-panel h3 { margin: 0 0 12px; font-size: 17px; }
 .osu-ranking-table { max-height: 264px; overflow: auto; scrollbar-gutter: stable; margin: 0; }
 .osu-ranking-table th, .osu-ranking-table td { height: 44px; line-height: 20px; padding: 8px 12px; }
@@ -124,3 +125,7 @@
 .osu-history-mode-filter { min-width: 220px; max-width: 100%; }
 .osu-lazy-marker { min-height: 1px; height: 1px; }
 .osu-table tr.osu-lazy-marker td { height: 1px; padding: 0; border: 0; line-height: 0; }
+
+.osu-player-overview { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.osu-player-totals { grid-template-columns: repeat(auto-fit, minmax(115px, 1fr)); }
+@media (max-width: 540px) { .osu-player-overview { grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); } }

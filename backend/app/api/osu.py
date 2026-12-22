@@ -504,10 +504,12 @@ def rankings():
                     ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY played_at DESC,game_id DESC,room_id DESC) AS newest
                 FROM osu_recorded_scores
             )
-            SELECT user_id,MAX(CASE WHEN newest=1 THEN username END) AS username,
+            SELECT r.user_id,MAX(CASE WHEN newest=1 THEN username END) AS username,
                    SUM(score) AS total_score,AVG(accuracy) AS average_accuracy,
-                   COUNT(*) AS plays,COUNT(accuracy) AS accuracy_plays
-            FROM recent GROUP BY user_id ORDER BY total_score DESC,user_id
+                   COUNT(*) AS plays,COUNT(accuracy) AS accuracy_plays,
+                   p.pp,p.global_rank,p.country_rank
+            FROM recent r LEFT JOIN osu_player_statistics p ON p.user_id=r.user_id AND p.mode='osu'
+            GROUP BY r.user_id ORDER BY total_score DESC,r.user_id
         """)
         maps = tx.query("""
             WITH recent AS (
@@ -588,6 +590,10 @@ def player(uid):
             COALESCE(SUM(COALESCE(json_extract(statistics,'$.count_50'),json_extract(statistics,'$.meh'),0)),0) AS count_50,
             COALESCE(SUM(COALESCE(json_extract(statistics,'$.count_miss'),json_extract(statistics,'$.miss'),0)),0) AS count_miss
             FROM osu_recorded_scores WHERE user_id=?""", (uid,))[0] if offset == 0 else None
+        if summary is not None:
+            profile = tx.query('SELECT global_rank,country_rank,pp FROM osu_player_statistics WHERE user_id=? AND mode=?',
+                               (uid, modes[0])) if len(modes) == 1 else []
+            summary.update(profile[0] if profile else {'global_rank': None, 'country_rank': None, 'pp': None})
     next_offset = offset + limit if limit is not None and len(history) > limit else None
     return jsonify(scores=history[:limit] if limit is not None else history, summary=summary, nextOffset=next_offset)
 

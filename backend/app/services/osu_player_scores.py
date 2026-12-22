@@ -112,13 +112,25 @@ def sync_selected_player(sql, uid, token, username):
     api = OsuAPI()
     failed = False
     try:
-        if username == str(uid):
-            try:
-                user = api.get(f'users/{uid}')
-                username = user.get('username') or username
-            except (OSError, ValueError, TypeError):
-                pass
         for mode in MODES:
+            try:
+                user = api.get(f'users/{uid}/{mode}?key=id')
+                username = user.get('username') or username
+                statistics = user.get('statistics') or {}
+                with sql.transaction(immediate=True) as tx:
+                    if not tx.query('SELECT 1 FROM osu_player_sync WHERE user_id=? AND token=?', (uid, token)):
+                        return
+                    tx.execute("""INSERT INTO osu_player_statistics
+                        (user_id,mode,global_rank,country_rank,pp) VALUES (?,?,?,?,?)
+                        ON CONFLICT(user_id,mode) DO UPDATE SET global_rank=excluded.global_rank,
+                        country_rank=excluded.country_rank,pp=excluded.pp""",
+                        (uid, mode, statistics.get('global_rank'), statistics.get('country_rank'), statistics.get('pp')))
+            except HTTPError as error:
+                failed = True
+                if error.code == 429:
+                    return
+            except (OSError, ValueError, KeyError, TypeError):
+                failed = True
             for kind in ('recent', 'best'):
                 seen = set()
                 offset = 0

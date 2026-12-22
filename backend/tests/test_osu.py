@@ -334,9 +334,11 @@ class OsuTests(unittest.TestCase):
             solo = {**multi, 'id': 124, 'legacy_score_id': 322, 'beatmap_id': 35,
                     'ended_at': '2026-01-02T00:00:00Z', 'legacy_total_score': 2000}
             with patch('app.services.osu_player_scores.OsuAPI.get',
-                       side_effect=lambda path, **kwargs: [multi, solo] if 'mode=osu' in path else []) as get:
+                       side_effect=lambda path, **kwargs: (
+                           {'username': 'Player', 'statistics': {'global_rank': 100, 'country_rank': 20, 'pp': 1234.5}}
+                           if '/scores/' not in path else [multi, solo] if 'mode=osu' in path else [])) as get:
                 sync_selected_player(sql, 10, 'token', 'Player')
-                self.assertEqual(get.call_count, 8)
+                self.assertEqual(get.call_count, 12)
             client = app.test_client()
             with patch('app.api.osu.current_user', return_value={'id': '1'}), \
                     patch('app.services.osu.OsuAPI.get') as get:
@@ -347,6 +349,8 @@ class OsuTests(unittest.TestCase):
                 self.assertEqual(first['scores'][0]['play_type'], 'solo')
                 self.assertEqual(first['scores'][0]['pp'], 25)
                 self.assertEqual(first['nextOffset'], 1)
+                profile = client.get('/api/osu/players/10?limit=1&mode=osu').json['summary']
+                self.assertEqual((profile['global_rank'], profile['country_rank'], profile['pp']), (100, 20, 1234.5))
                 filtered = client.get('/api/osu/players/10?limit=1&mode=osu&mode=mania').json
                 self.assertEqual(filtered['scores'][0]['record_id'], first['scores'][0]['record_id'])
                 self.assertEqual(filtered['nextOffset'], 1)
@@ -357,7 +361,9 @@ class OsuTests(unittest.TestCase):
                 self.assertEqual(second['scores'][0]['pp'], 25)
                 self.assertEqual(second['scores'][0]['mods'], ['HD'])
                 self.assertIsNone(second['nextOffset'])
-                self.assertEqual(client.get('/api/osu/rankings').json['players'][0]['total_score'], 3000)
+                ranked = client.get('/api/osu/rankings').json['players'][0]
+                self.assertEqual(ranked['total_score'], 3000)
+                self.assertEqual((ranked['pp'], ranked['global_rank'], ranked['country_rank']), (1234.5, 100, 20))
                 self.assertEqual(client.get('/api/osu/players/10/sync').json['sync']['status'], 'done')
                 get.assert_not_called()
 
