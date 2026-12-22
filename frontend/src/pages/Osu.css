@@ -140,3 +140,8 @@
 .osu-history-filters .osu-member-select { margin-top: 0; }
 
 .osu-ranking-best { color: #9e3367; font-weight: 700; }
+
+.osu-stat-value { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px; min-width: 0; }
+.osu-stat-change { font-size: 13px; font-weight: 600; color: #64777c; white-space: nowrap; }
+.osu-stat-change.positive { color: #176a61; }
+.osu-stat-change.negative { color: #b33f45; }

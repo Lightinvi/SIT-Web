@@ -693,6 +693,10 @@ type PlayerSummary = {
   plays: number; total_score: number; average_accuracy: number | null
   count_300: number; count_100: number; count_50: number; count_miss: number
   global_rank: number | null; country_rank: number | null; pp: number | null
+  global_rank_change_7d: number | null; country_rank_change_7d: number | null
+  pp_change_7d: number | null; average_accuracy_change_7d: number | null
+  plays_change_7d: number; total_score_change_7d: number
+  count_300_change_7d: number; count_100_change_7d: number; count_50_change_7d: number; count_miss_change_7d: number
 }
 type PlayerHistoryPage = { scores: Score[]; summary: PlayerSummary | null; nextOffset: number | null }
 type PlayerSync = { status: 'running' | 'done' | 'error'; error: string | null }
@@ -818,18 +822,27 @@ function Records({ data }: { data: Overview }) {
     }
   }, [selectedId, nextOffset, modeQuery])
 
-  const stats = [
-    ['紀錄次數', number(summary?.plays ?? 0)],
-    ['全球排名', summary?.global_rank == null ? '—' : '#' + number(summary.global_rank)],
-    ['國內排名', summary?.country_rank == null ? '—' : '#' + number(summary.country_rank)],
-    ['PP', summary?.pp == null ? '—' : number(Number(summary.pp.toFixed(2)))],
-    ['累積分數', cumulativeScore(summary?.total_score ?? 0)],
-    ['平均準確度', accuracyText(summary?.average_accuracy)],
-    ['300', number(summary?.count_300 ?? 0)],
-    ['100', number(summary?.count_100 ?? 0)],
-    ['50', number(summary?.count_50 ?? 0)],
-    ['MISS', number(summary?.count_miss ?? 0)],
+  const stats: { label: string; value: string; change?: number | null; percent?: boolean }[] = [
+    { label: '紀錄次數', value: number(summary?.plays ?? 0), change: summary?.plays_change_7d ?? null },
+    { label: '全球排名', value: summary?.global_rank == null ? '—' : '#' + number(summary.global_rank), change: summary?.global_rank_change_7d ?? null },
+    { label: '國內排名', value: summary?.country_rank == null ? '—' : '#' + number(summary.country_rank), change: summary?.country_rank_change_7d ?? null },
+    { label: 'PP', value: summary?.pp == null ? '—' : number(Number(summary.pp.toFixed(2))), change: summary?.pp_change_7d ?? null },
+    { label: '累積分數', value: cumulativeScore(summary?.total_score ?? 0), change: summary?.total_score_change_7d ?? null },
+    { label: '平均準確度', value: accuracyText(summary?.average_accuracy), change: summary?.average_accuracy_change_7d ?? null, percent: true },
+    { label: '300', value: number(summary?.count_300 ?? 0), change: summary?.count_300_change_7d ?? null },
+    { label: '100', value: number(summary?.count_100 ?? 0), change: summary?.count_100_change_7d ?? null },
+    { label: '50', value: number(summary?.count_50 ?? 0), change: summary?.count_50_change_7d ?? null },
+    { label: 'MISS', value: number(summary?.count_miss ?? 0), change: summary?.count_miss_change_7d ?? null },
   ]
+  function renderStat({ label, value, change, percent }: typeof stats[number]) {
+    const delta = change == null ? null : Number((change * (percent ? 100 : 1)).toFixed(2))
+    const changeText = delta == null ? '—' : (delta > 0 ? '+' : '') + (percent ? delta.toFixed(2) + '%' : label === '累積分數' ? cumulativeScore(delta) : number(delta))
+    return <div key={label}><span>{label}</span><strong className="osu-stat-value">{value}
+      {change !== undefined && <small className={`osu-stat-change${delta == null || delta === 0 ? '' : delta > 0 ? ' positive' : ' negative'}`}
+        title={delta == null ? '尚無七天前的資料' : '近 7 天變化'}>({changeText})</small>}
+    </strong></div>
+  }
+
   return <><h2>玩家紀錄</h2>
     <label htmlFor={playerInputId}>選擇玩家</label>
     <Select inputId={playerInputId} instanceId={playerInputId} className="osu-member-select" classNamePrefix="osu-member"
@@ -837,8 +850,8 @@ function Records({ data }: { data: Overview }) {
       placeholder="請選擇玩家" onChange={option => navigate('/osu/records/' + (option?.value ?? ''))} />
 
     {error && <p role="alert">{error}</p>}
-    {selectedId && <><div className="osu-stats osu-player-overview">{stats.slice(0, 4).map(([label, value]) => <div key={label}><span>{label}</span><strong>{value}</strong></div>)}</div>
-      <div className="osu-stats osu-player-totals">{stats.slice(4).map(([label, value]) => <div key={label}><span>{label}</span><strong>{value}</strong></div>)}</div>
+    {selectedId && <><div className="osu-stats osu-player-overview">{stats.slice(0, 4).map(renderStat)}</div>
+      <div className="osu-stats osu-player-totals">{stats.slice(4).map(renderStat)}</div>
       <div className="osu-heading"><h3>近期遊玩圖譜與歷史成績</h3>
         <div className="osu-actions osu-history-filters">
         <div className="osu-history-status-filter"><Select className="osu-member-select" classNamePrefix="osu-member"

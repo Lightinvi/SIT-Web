@@ -593,17 +593,29 @@ def player(uid):
     with transaction() as tx:
         ensure_schema(tx)
         history = scores(tx, condition, params, limit=limit + 1 if limit is not None else None, offset=offset)
-        summary = tx.query("""SELECT COUNT(*) AS plays,COALESCE(SUM(score),0) AS total_score,
+        summary_sql = """SELECT COUNT(*) AS plays,COALESCE(SUM(score),0) AS total_score,
             AVG(accuracy) AS average_accuracy,
             COALESCE(SUM(COALESCE(json_extract(statistics,'$.count_300'),json_extract(statistics,'$.great'),0)),0) AS count_300,
             COALESCE(SUM(COALESCE(json_extract(statistics,'$.count_100'),json_extract(statistics,'$.ok'),0)),0) AS count_100,
             COALESCE(SUM(COALESCE(json_extract(statistics,'$.count_50'),json_extract(statistics,'$.meh'),0)),0) AS count_50,
             COALESCE(SUM(COALESCE(json_extract(statistics,'$.count_miss'),json_extract(statistics,'$.miss'),0)),0) AS count_miss
-            FROM osu_recorded_scores WHERE user_id=? AND passed=1""", (uid,))[0] if offset == 0 else None
+            FROM osu_recorded_scores WHERE user_id=? AND passed=1"""
+        summary = tx.query(summary_sql, (uid,))[0] if offset == 0 else None
         if summary is not None:
             profile = tx.query('SELECT global_rank,country_rank,pp FROM osu_player_statistics WHERE user_id=? AND mode=?',
                                (uid, modes[0])) if len(modes) == 1 else []
             summary.update(profile[0] if profile else {'global_rank': None, 'country_rank': None, 'pp': None})
+            previous = tx.query("""SELECT global_rank,country_rank,pp FROM osu_player_statistics_history
+                WHERE user_id=? AND mode=? AND recorded_on=date('now','-7 days')""",
+                (uid, modes[0])) if len(modes) == 1 else []
+            baseline = previous[0] if previous else {}
+            for field in ('global_rank', 'country_rank', 'pp'):
+                current, old = summary[field], baseline.get(field)
+                summary[field + '_change_7d'] = (current - old if field == 'pp' else old - current) if current is not None and old is not None else None
+            previous_totals = tx.query(summary_sql + " AND julianday(played_at)<=julianday('now','-7 days')", (uid,))[0]
+            for field in ('plays', 'total_score', 'average_accuracy', 'count_300', 'count_100', 'count_50', 'count_miss'):
+                current, old = summary[field], previous_totals[field]
+                summary[field + '_change_7d'] = current - old if current is not None and old is not None else None
     next_offset = offset + limit if limit is not None and len(history) > limit else None
     return jsonify(scores=history[:limit] if limit is not None else history, summary=summary, nextOffset=next_offset)
 

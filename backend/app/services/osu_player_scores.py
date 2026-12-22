@@ -126,6 +126,23 @@ def sync_selected_player(sql, uid, token, username):
                         ON CONFLICT(user_id,mode) DO UPDATE SET global_rank=excluded.global_rank,
                         country_rank=excluded.country_rank,pp=excluded.pp""",
                         (uid, mode, statistics.get('global_rank'), statistics.get('country_rank'), statistics.get('pp')))
+                    tx.execute("""INSERT INTO osu_player_statistics_history
+                        (user_id,mode,recorded_on,global_rank,country_rank,pp)
+                        VALUES (?,?,date('now'),?,?,?)
+                        ON CONFLICT(user_id,mode,recorded_on) DO UPDATE SET
+                        global_rank=excluded.global_rank,country_rank=excluded.country_rank,pp=excluded.pp""",
+                        (uid, mode, statistics.get('global_rank'), statistics.get('country_rank'), statistics.get('pp')))
+                    rank_history = user.get('rank_history') or {}
+                    ranks = rank_history.get('data') or []
+                    if rank_history.get('mode') == mode and len(ranks) >= 8:
+                        past_rank = ranks[-8]
+                        if isinstance(past_rank, int) and past_rank > 0:
+                            tx.execute("""INSERT INTO osu_player_statistics_history
+                                (user_id,mode,recorded_on,global_rank)
+                                VALUES (?,?,date('now','-7 days'),?)
+                                ON CONFLICT(user_id,mode,recorded_on) DO UPDATE SET
+                                global_rank=COALESCE(osu_player_statistics_history.global_rank,excluded.global_rank)""",
+                                (uid, mode, past_rank))
             except HTTPError as error:
                 failed = True
                 if error.code == 429:

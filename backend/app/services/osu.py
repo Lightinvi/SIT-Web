@@ -81,6 +81,10 @@ def ensure_schema(tx):
             user_id INTEGER NOT NULL, mode TEXT NOT NULL,
             global_rank INTEGER, country_rank INTEGER, pp REAL,
             PRIMARY KEY (user_id,mode))""",
+        """CREATE TABLE IF NOT EXISTS osu_player_statistics_history (
+            user_id INTEGER NOT NULL, mode TEXT NOT NULL, recorded_on TEXT NOT NULL,
+            global_rank INTEGER, country_rank INTEGER, pp REAL,
+            PRIMARY KEY (user_id,mode,recorded_on))""",
         """CREATE TABLE IF NOT EXISTS osu_player_sync (
             user_id INTEGER PRIMARY KEY, token TEXT NOT NULL, status TEXT NOT NULL,
             started_at INTEGER NOT NULL, finished_at INTEGER, error TEXT)""",
