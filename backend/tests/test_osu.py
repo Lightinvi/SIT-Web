@@ -281,10 +281,15 @@ class OsuTests(unittest.TestCase):
                     (1, 2, 30, 'Player C', 34, 1200, None),
                 ):
                     tx.execute('''INSERT INTO osu_scores
-                        (room_id,game_id,user_id,username,beatmap_id,title,played_at,score,statistics,accuracy)
-                        VALUES (?,?,?,?,?,?,?,?,?,?)''',
+                        (room_id,game_id,user_id,username,beatmap_id,title,played_at,score,statistics,accuracy,passed)
+                        VALUES (?,?,?,?,?,?,?,?,?,?,1)''',
                                (room, game, user, username, beatmap, f'Map {beatmap}',
                                 f'2026-01-01T00:00:0{game}Z', score, '{}', accuracy))
+                tx.execute("""INSERT INTO osu_scores
+                    (room_id,game_id,user_id,username,beatmap_id,title,played_at,score,statistics,accuracy,passed)
+                    VALUES (2,5,10,'Player A',35,'Map 35','2026-01-01T00:00:05Z',5000,'{}',0.5,0)""")
+                tx.execute("""UPDATE osu_scores SET mods='["HD"]',pp=100,max_combo=50,statistics='{"count_300":42}'
+                    WHERE room_id=1 AND game_id=1 AND user_id=10""")
                 tx.execute("INSERT INTO osu_beatmaps VALUES (?,?)", (34, '{"stars": 5.4}'))
             client = app.test_client()
             self.assertEqual(client.get('/api/osu/rankings').status_code, 401)
@@ -307,6 +312,10 @@ class OsuTests(unittest.TestCase):
                 self.assertEqual([entry['user_id'] for entry in ranking['accuracies']], [10, 20])
                 self.assertEqual(ranking['scores'][1]['score'], 1000)
                 self.assertAlmostEqual(ranking['scores'][1]['accuracy'], 0.90)
+                self.assertEqual(ranking['scores'][1]['mods'], ['HD'])
+                self.assertEqual(ranking['scores'][1]['pp'], 100)
+                self.assertEqual(ranking['scores'][1]['max_combo'], 50)
+                self.assertEqual(ranking['scores'][1]['statistics'], {'count_300': 42})
                 self.assertEqual(ranking['accuracies'][0]['score'], 800)
                 self.assertAlmostEqual(ranking['accuracies'][0]['accuracy'], 0.99)
                 self.assertEqual(client.get('/api/osu/rankings/maps/999').json, {'scores': [], 'accuracies': []})

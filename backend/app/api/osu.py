@@ -500,13 +500,15 @@ def rankings():
         ensure_schema(tx)
         players = tx.query("""
             WITH recent AS (
-                SELECT user_id,username,score,accuracy,
+                SELECT user_id,username,score,accuracy,passed,
                     ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY played_at DESC,game_id DESC,room_id DESC) AS newest
                 FROM osu_recorded_scores
             )
             SELECT r.user_id,MAX(CASE WHEN newest=1 THEN username END) AS username,
-                   SUM(score) AS total_score,AVG(accuracy) AS average_accuracy,
-                   COUNT(*) AS plays,COUNT(accuracy) AS accuracy_plays,
+                   COALESCE(SUM(CASE WHEN passed=1 THEN score END),0) AS total_score,
+                   AVG(CASE WHEN passed=1 THEN accuracy END) AS average_accuracy,
+                   COUNT(CASE WHEN passed=1 THEN 1 END) AS plays,
+                   COUNT(CASE WHEN passed=1 THEN accuracy END) AS accuracy_plays,
                    p.pp,p.global_rank,p.country_rank
             FROM recent r LEFT JOIN osu_player_statistics p ON p.user_id=r.user_id AND p.mode='osu'
             GROUP BY r.user_id ORDER BY total_score DESC,r.user_id
@@ -536,7 +538,7 @@ def map_rankings(bid):
         ensure_schema(tx)
         rows = tx.query("""
             WITH ranked AS (
-                SELECT user_id,username,score,accuracy,played_at,room_id,game_id,
+                SELECT user_id,username,score,accuracy,played_at,room_id,game_id,mods,pp,max_combo,statistics,
                     ROW_NUMBER() OVER (
                         PARTITION BY user_id ORDER BY score DESC,accuracy DESC,played_at DESC,game_id DESC,room_id DESC
                     ) AS score_position,
@@ -551,6 +553,8 @@ def map_rankings(bid):
     score_ranking = []
     accuracy_ranking = []
     for row in rows:
+        row['mods'] = json.loads(row['mods']) if row['mods'] is not None else None
+        row['statistics'] = json.loads(row['statistics'])
         score_position = row.pop('score_position')
         accuracy_position = row.pop('accuracy_position')
         if score_position == 1:
