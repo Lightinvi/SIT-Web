@@ -827,8 +827,8 @@ function Records({ data }: { data: Overview }) {
     { label: '全球排名', value: summary?.global_rank == null ? '—' : '#' + number(summary.global_rank), change: summary?.global_rank_change_7d ?? null },
     { label: '國內排名', value: summary?.country_rank == null ? '—' : '#' + number(summary.country_rank), change: summary?.country_rank_change_7d ?? null },
     { label: 'PP', value: summary?.pp == null ? '—' : number(Number(summary.pp.toFixed(2))), change: summary?.pp_change_7d ?? null },
-    { label: '累積分數', value: cumulativeScore(summary?.total_score ?? 0), change: summary?.total_score_change_7d ?? null },
     { label: '平均準確度', value: accuracyText(summary?.average_accuracy), change: summary?.average_accuracy_change_7d ?? null, percent: true },
+    { label: '累積分數', value: cumulativeScore(summary?.total_score ?? 0), change: summary?.total_score_change_7d ?? null },
     { label: '300', value: number(summary?.count_300 ?? 0), change: summary?.count_300_change_7d ?? null },
     { label: '100', value: number(summary?.count_100 ?? 0), change: summary?.count_100_change_7d ?? null },
     { label: '50', value: number(summary?.count_50 ?? 0), change: summary?.count_50_change_7d ?? null },
@@ -845,13 +845,16 @@ function Records({ data }: { data: Overview }) {
 
   return <><h2>玩家紀錄</h2>
     <label htmlFor={playerInputId}>選擇玩家</label>
+    <div className="osu-player-picker">
     <Select inputId={playerInputId} instanceId={playerInputId} className="osu-member-select" classNamePrefix="osu-member"
       options={playerOptions} value={playerOptions.find(option => option.value === selectedId) ?? null}
       placeholder="請選擇玩家" onChange={option => navigate('/osu/records/' + (option?.value ?? ''))} />
+      <button disabled={!selectedId || syncing} onClick={() => setRefreshRequest(request => request + 1)}><RefreshCw size={16} />刷新</button>
+    </div>
 
     {error && <p role="alert">{error}</p>}
-    {selectedId && <><div className="osu-stats osu-player-overview">{stats.slice(0, 4).map(renderStat)}</div>
-      <div className="osu-stats osu-player-totals">{stats.slice(4).map(renderStat)}</div>
+    {selectedId && <><div className="osu-stats osu-player-overview">{stats.slice(0, 5).map(renderStat)}</div>
+      <div className="osu-stats osu-player-totals">{stats.slice(5).map(renderStat)}</div>
       <div className="osu-heading"><h3>近期遊玩圖譜與歷史成績</h3>
         <div className="osu-actions osu-history-filters">
         <div className="osu-history-status-filter"><Select className="osu-member-select" classNamePrefix="osu-member"
@@ -862,7 +865,6 @@ function Records({ data }: { data: Overview }) {
           aria-label="遊玩模式" placeholder="所有模式" options={modeOptions}
           value={modeOptions.find(option => option.value === selectedMode) ?? null}
           onChange={option => setSelectedMode(option?.value ?? null)} /></div>
-        <button disabled={syncing} onClick={() => setRefreshRequest(request => request + 1)}><RefreshCw size={16} />刷新</button>
         </div>
       </div><ScoreTable scores={scores} hasMore={nextOffset != null && !loadingMore && !pageError} onLoadMore={loadMore} />
       {pageError && <button onClick={() => void loadMore()}>重新載入更多紀錄</button>}</>}
