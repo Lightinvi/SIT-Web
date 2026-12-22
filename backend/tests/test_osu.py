@@ -312,6 +312,55 @@ class OsuTests(unittest.TestCase):
                 self.assertEqual(client.get('/api/osu/rankings/maps/999').json, {'scores': [], 'accuracies': []})
 
 
+    def test_selected_player_import_merges_scores_and_ranks_cached_data(self):
+        from app.services.osu_player_scores import sync_selected_player
+
+        with tempfile.TemporaryDirectory() as directory:
+            app = create_app({'TESTING': True, 'SECRET_KEY': 'test',
+                              'SQL_DATABASE_PATH': str(Path(directory) / 'test.db'), 'LOG_DIRECTORY': directory})
+            sql = app.extensions['sql']
+            with sql.transaction(immediate=True) as tx:
+                ensure_schema(tx)
+                tx.execute('''INSERT INTO osu_scores
+                    (room_id,game_id,user_id,username,beatmap_id,title,played_at,score,statistics,
+                     accuracy,max_combo,mode,legacy_score_id,metadata_checked)
+                    VALUES (1,1,10,'Player',34,'Map 34','2026-01-01T00:00:00Z',1000,
+                            '{"count_300":20}',0.95,50,'osu','321',1)''')
+                tx.execute("INSERT INTO osu_player_sync VALUES (10,'token','running',0,NULL,NULL)")
+            multi = {'id': 123, 'legacy_score_id': 321, 'user_id': 10, 'beatmap_id': 34,
+                     'ended_at': '2026-01-01T00:00:00Z', 'legacy_total_score': 1000,
+                     'accuracy': .95, 'max_combo': 50, 'ruleset_id': 0,
+                     'mods': [{'acronym': 'HD'}], 'pp': 25, 'statistics': {'great': 20}}
+            solo = {**multi, 'id': 124, 'legacy_score_id': 322, 'beatmap_id': 35,
+                    'ended_at': '2026-01-02T00:00:00Z', 'legacy_total_score': 2000}
+            with patch('app.services.osu_player_scores.OsuAPI.get',
+                       side_effect=lambda path, **kwargs: [multi, solo] if 'mode=osu' in path else []) as get:
+                sync_selected_player(sql, 10, 'token', 'Player')
+                self.assertEqual(get.call_count, 8)
+            client = app.test_client()
+            with patch('app.api.osu.current_user', return_value={'id': '1'}), \
+                    patch('app.services.osu.OsuAPI.get') as get:
+                first = client.get('/api/osu/players/10?limit=1').json
+                self.assertEqual(first['summary']['plays'], 2)
+                self.assertEqual(first['summary']['total_score'], 3000)
+                self.assertEqual(first['summary']['count_300'], 40)
+                self.assertEqual(first['scores'][0]['play_type'], 'solo')
+                self.assertEqual(first['scores'][0]['pp'], 25)
+                self.assertEqual(first['nextOffset'], 1)
+                filtered = client.get('/api/osu/players/10?limit=1&mode=osu&mode=mania').json
+                self.assertEqual(filtered['scores'][0]['record_id'], first['scores'][0]['record_id'])
+                self.assertEqual(filtered['nextOffset'], 1)
+                self.assertEqual(client.get('/api/osu/players/10?limit=1&mode=taiko').json['scores'], [])
+                self.assertEqual(client.get('/api/osu/players/10?mode=invalid').status_code, 400)
+                second = client.get('/api/osu/players/10?limit=1&offset=1').json
+                self.assertEqual(second['scores'][0]['play_type'], 'multi')
+                self.assertEqual(second['scores'][0]['pp'], 25)
+                self.assertEqual(second['scores'][0]['mods'], ['HD'])
+                self.assertIsNone(second['nextOffset'])
+                self.assertEqual(client.get('/api/osu/rankings').json['players'][0]['total_score'], 3000)
+                self.assertEqual(client.get('/api/osu/players/10/sync').json['sync']['status'], 'done')
+                get.assert_not_called()
+
     def test_closed_room_combo_backfill_only_updates_recorded_scores(self):
         with tempfile.TemporaryDirectory() as directory:
             sql = SQLManager(str(Path(directory) / 'old.db'))

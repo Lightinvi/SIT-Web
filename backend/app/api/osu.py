@@ -13,6 +13,7 @@ from app.models.member import ensure_member_schema
 from app.services.osu import OsuAPI, beatmap_id, ensure_schema, map_title, store_beatmap
 from app.services.osu_accounts import OsuAccountError, account_link, ensure_account_schema, set_account
 from app.services.osu_irc import irc_status, remove_irc, save_irc
+from app.services.osu_player_scores import start_player_sync, sync_status
 
 osu_bp = Blueprint('osu', __name__)
 
@@ -74,10 +75,15 @@ def transaction():
     return current_app.extensions['sql'].transaction(immediate=True)
 
 
-def scores(tx, condition='', params=()):
-    rows = tx.query('SELECT * FROM osu_scores ' + condition + ' ORDER BY played_at DESC, game_id DESC', params)
+def scores(tx, condition='', params=(), *, limit=None, offset=0):
+    query = 'SELECT * FROM osu_recorded_scores ' + condition + ' ORDER BY played_at DESC, game_id DESC, record_id DESC'
+    if limit is not None:
+        query += ' LIMIT ? OFFSET ?'
+        params = (*params, limit, offset)
+    rows = tx.query(query, params)
     for row in rows:
         row['statistics'] = json.loads(row['statistics'])
+        row['mods'] = json.loads(row['mods']) if row['mods'] is not None else None
     return rows
 
 
@@ -176,7 +182,10 @@ def overview():
                     entry[field] = metadata.get(field)
                 if metadata.get('title'):
                     entry['title'] = f"{metadata.get('artist') or ''} - {metadata['title']} [{metadata.get('version') or ''}]"
-        players = tx.query('SELECT user_id, MAX(username) AS username, COUNT(*) AS plays FROM osu_scores GROUP BY user_id ORDER BY username')
+        players = tx.query("""SELECT user_id,MAX(username) AS username,SUM(plays) AS plays FROM (
+            SELECT user_id,username,1 AS plays FROM osu_recorded_scores
+            UNION ALL SELECT osu_user_id,osu_username,0 FROM osu_account_links
+            ) GROUP BY user_id ORDER BY username""")
     return jsonify(rooms=rooms, playlists=playlists, players=players, account=linked_account, csrfToken=session.get('csrf', ''),
                    irc=linked_irc, ircConfigured=bool(linked_irc and linked_irc['verified']),
                    apiConfigured=OsuAPI().configured)
@@ -493,7 +502,7 @@ def rankings():
             WITH recent AS (
                 SELECT user_id,username,score,accuracy,
                     ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY played_at DESC,game_id DESC,room_id DESC) AS newest
-                FROM osu_scores
+                FROM osu_recorded_scores
             )
             SELECT user_id,MAX(CASE WHEN newest=1 THEN username END) AS username,
                    SUM(score) AS total_score,AVG(accuracy) AS average_accuracy,
@@ -504,7 +513,7 @@ def rankings():
             WITH recent AS (
                 SELECT beatmap_id,title,played_at,
                     ROW_NUMBER() OVER (PARTITION BY beatmap_id ORDER BY played_at DESC,game_id DESC,room_id DESC,user_id) AS newest
-                FROM osu_scores
+                FROM osu_recorded_scores
             )
             SELECT r.beatmap_id,r.title,b.metadata FROM recent r
             LEFT JOIN osu_beatmaps b ON b.id=r.beatmap_id
@@ -532,7 +541,7 @@ def map_rankings(bid):
                     ROW_NUMBER() OVER (
                         PARTITION BY user_id ORDER BY accuracy DESC,score DESC,played_at DESC,game_id DESC,room_id DESC
                     ) AS accuracy_position
-                FROM osu_scores WHERE beatmap_id=?
+                FROM osu_recorded_scores WHERE beatmap_id=?
             )
             SELECT * FROM ranked
             WHERE score_position=1 OR (accuracy_position=1 AND accuracy IS NOT NULL)
@@ -553,7 +562,55 @@ def map_rankings(bid):
 
 @osu_bp.get('/players/<int:uid>')
 def player(uid):
+    limit = request.args.get('limit')
+    try:
+        limit = None if limit is None else int(limit)
+        offset = int(request.args.get('offset', 0))
+    except (ValueError, TypeError):
+        raise ValueError('無效的分頁參數') from None
+    if offset < 0 or (limit is not None and not 1 <= limit <= 100):
+        raise ValueError('無效的分頁參數')
+    modes = request.args.getlist('mode')
+    if any(mode not in ('osu', 'taiko', 'fruits', 'mania', 'unknown') for mode in modes):
+        raise ValueError('無效的遊玩模式')
+    condition = 'WHERE user_id=?'
+    params = [uid]
+    if modes:
+        condition += " AND COALESCE(mode,'unknown') IN (" + ','.join('?' for _ in modes) + ')'
+        params.extend(modes)
     with transaction() as tx:
         ensure_schema(tx)
-        history = scores(tx, 'WHERE user_id=?', (uid,))
-    return jsonify(scores=history)
+        history = scores(tx, condition, params, limit=limit + 1 if limit is not None else None, offset=offset)
+        summary = tx.query("""SELECT COUNT(*) AS plays,COALESCE(SUM(score),0) AS total_score,
+            AVG(accuracy) AS average_accuracy,
+            COALESCE(SUM(COALESCE(json_extract(statistics,'$.count_300'),json_extract(statistics,'$.great'),0)),0) AS count_300,
+            COALESCE(SUM(COALESCE(json_extract(statistics,'$.count_100'),json_extract(statistics,'$.ok'),0)),0) AS count_100,
+            COALESCE(SUM(COALESCE(json_extract(statistics,'$.count_50'),json_extract(statistics,'$.meh'),0)),0) AS count_50,
+            COALESCE(SUM(COALESCE(json_extract(statistics,'$.count_miss'),json_extract(statistics,'$.miss'),0)),0) AS count_miss
+            FROM osu_recorded_scores WHERE user_id=?""", (uid,))[0] if offset == 0 else None
+    next_offset = offset + limit if limit is not None and len(history) > limit else None
+    return jsonify(scores=history[:limit] if limit is not None else history, summary=summary, nextOffset=next_offset)
+
+
+@osu_bp.get('/players/<int:uid>/sync')
+def player_sync_status(uid):
+    with transaction() as tx:
+        ensure_schema(tx)
+        return jsonify(sync=sync_status(tx, uid))
+
+
+@osu_bp.post('/players/<int:uid>/sync')
+def request_player_sync(uid):
+    if not 0 < uid < 2**31:
+        raise ValueError('無效的玩家 ID')
+    if not OsuAPI().configured:
+        return jsonify(error='尚未設定 osu! API 憑證，顯示已儲存的紀錄。'), 503
+    with transaction() as tx:
+        ensure_schema(tx)
+        ensure_account_schema(tx)
+        rows = tx.query("""SELECT username FROM (
+            SELECT username,played_at FROM osu_recorded_scores WHERE user_id=?
+            UNION ALL SELECT osu_username,'' FROM osu_account_links WHERE osu_user_id=?
+            ) ORDER BY played_at DESC LIMIT 1""", (uid, uid))
+        username = rows[0]['username'] if rows else str(uid)
+    return jsonify(sync=start_player_sync(current_app.extensions['sql'], uid, username)), 202

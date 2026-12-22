@@ -116,3 +116,11 @@
 .osu-playlist-map-table td { height: 64px; padding: 10px 12px; }
 .osu-page .osu-playlist-map-table th button { display: inline-flex; gap: 5px; padding: 0; border: 0; background: transparent; color: inherit; font: inherit; }
 .osu-playlist-map-table th[aria-sort="ascending"] button, .osu-playlist-map-table th[aria-sort="descending"] button { color: #9e3367; }
+.osu-history-table { max-height: 484px; overflow: auto; scrollbar-gutter: stable; }
+.osu-history-table th { position: sticky; top: 0; z-index: 1; }
+.osu-history-table th, .osu-history-table td { height: 44px; line-height: 20px; padding: 8px 12px; }
+.osu-history-table td:nth-child(2) { min-width: 180px; max-width: 280px; }
+.osu-history-song { display: block; max-width: 256px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.osu-history-mode-filter { min-width: 220px; max-width: 100%; }
+.osu-lazy-marker { min-height: 1px; height: 1px; }
+.osu-table tr.osu-lazy-marker td { height: 1px; padding: 0; border: 0; line-height: 0; }

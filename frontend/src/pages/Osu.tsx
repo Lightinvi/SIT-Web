@@ -1,9 +1,10 @@
-import { useEffect, useId, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
 import Select from 'react-select'
 import { Link, NavLink, Navigate, Route, Routes, useNavigate, useParams } from 'react-router-dom'
 import { ArrowLeft, ListMusic, Users, Trophy, History, RefreshCw, ChevronDown, Link2, ArrowUpDown, ChevronUp } from 'lucide-react'
 import type { OsuAccountLink } from '../api/osuAccounts'
+import { useLazyList, useLoadSentinel } from '../hooks/useLazyList'
 import './Osu.css'
 
 type Player = { id: number; username: string; mods?: string[] | null }
@@ -20,7 +21,7 @@ type Playlist = {
   id: number; name: string; maps: MapEntry[]; creator_id: string | null; creator: string | null
   min_stars: number | null; max_stars: number | null; editors: MemberOption[]; is_owner: boolean; can_edit: boolean; can_delete: boolean
 }
-type Score = { room_id: number; game_id: number; user_id: number; username: string; beatmap_id: number; title: string; played_at: string; score: number; accuracy: number | null; max_combo: number | null; statistics: Record<string, number> }
+type Score = { record_id: string; play_type: 'solo' | 'multi'; mode: string | null; mods: string[] | null; pp: number | null; room_id: number; game_id: number; user_id: number; username: string; beatmap_id: number; title: string; played_at: string; score: number; accuracy: number | null; max_combo: number | null; statistics: Record<string, number> }
 type Beatmap = {
   id: number; title: string | null; artist: string | null; version: string | null; creator: string | null
   cover: string | null; mode: string | null; stars: number | null; bpm: number | null
@@ -56,11 +57,12 @@ async function api<T>(path = '', body?: object, token?: string): Promise<T> {
 }
 
 const number = (value: number) => value.toLocaleString('zh-TW')
+const cumulativeScore = (value: number) => value > 100_000_000 ? value.toExponential(2) : number(value)
 const mapNumber = (value: number | null | undefined) => value == null ? '—' : Number(value.toFixed(2)).toString()
 const mapDuration = (value: number | null | undefined) => value == null ? '—' : `${Math.floor(value / 60)} 分 ${value % 60} 秒`
 const modeNames: Record<string, string> = { osu: 'osu!', taiko: 'osu!taiko', fruits: 'osu!catch', mania: 'osu!mania' }
+const modeOptions = Object.entries(modeNames).map(([value, label]) => ({ value, label }))
 const total = (scores: Score[]) => scores.reduce((sum, score) => sum + score.score, 0)
-const hits = (scores: Score[], legacy: string, modern: string) => scores.reduce((sum, score) => sum + (score.statistics[legacy] ?? score.statistics[modern] ?? 0), 0)
 
 const accuracyText = (value: number | null | undefined) => value == null ? '—' : `${(value * 100).toFixed(2)}%`
 function averageAccuracy(scores: Score[]) {
@@ -68,15 +70,33 @@ function averageAccuracy(scores: Score[]) {
   return values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : null
 }
 
-function ScoreTable({ scores, grouped = false }: { scores: Score[]; grouped?: boolean }) {
-  return <div className="osu-table"><table><thead><tr>{!grouped && <th>歌曲</th>}<th>玩家</th><th>分數</th><th>準確率</th><th>最大連擊</th><th>300</th><th>100</th><th>50</th><th>Miss</th>{!grouped && <th>時間</th>}</tr></thead><tbody>
-    {scores.map(score => <tr key={`${score.room_id}-${score.game_id}-${score.user_id}`}>
-      {!grouped && <td><a href={`https://osu.ppy.sh/beatmaps/${score.beatmap_id}`} target="_blank" rel="noreferrer">{score.title}</a></td>}
-      <td>{score.username}</td><td>{number(score.score)}</td><td>{accuracyText(score.accuracy)}</td><td>{score.max_combo == null ? '—' : number(score.max_combo)}</td>
-      {[['count_300', 'great'], ['count_100', 'ok'], ['count_50', 'meh'], ['count_miss', 'miss']].map(([legacy, modern]) => <td key={legacy}>{score.statistics[legacy] ?? score.statistics[modern] ?? '—'}</td>)}
-      {!grouped && <td>{new Date(score.played_at).toLocaleString('zh-TW')}</td>}
-    </tr>)}
-  </tbody></table>{!scores.length && <p>暫無遊玩紀錄</p>}</div>
+function ScoreTable({ scores, grouped = false, hasMore = false, onLoadMore }: {
+  scores: Score[]; grouped?: boolean; hasMore?: boolean; onLoadMore?: () => void
+}) {
+  const visible = useLazyList(grouped ? scores : [], String(scores[0]?.game_id ?? ''))
+  const loadMore = useCallback(() => onLoadMore?.(), [onLoadMore])
+  const marker = useLoadSentinel(!grouped && hasMore, loadMore)
+  const columns = grouped ? 8 : 12
+  return <div className={`osu-table${grouped ? '' : ' osu-history-table'}`}
+    tabIndex={!grouped ? 0 : undefined} aria-label={!grouped ? '玩家歷史成績' : undefined}>
+    <table><thead><tr>
+      {grouped ? <th>玩家</th> : <><th>遊玩</th><th>歌曲</th><th>Mods</th><th>PP</th></>}
+      <th>分數</th><th>準確率</th><th>最大連擊</th><th>300</th><th>100</th><th>50</th><th>Miss</th>{!grouped && <th>時間</th>}
+    </tr></thead><tbody>
+      {(grouped ? visible.items : scores).map(score => <tr key={score.record_id}>
+        {grouped ? <td>{score.username}</td> : <>
+          <td>{score.play_type === 'multi' ? 'Multi' : 'Solo'}</td>
+          <td><a className="osu-history-song" title={score.title} href={`https://osu.ppy.sh/beatmaps/${score.beatmap_id}`} target="_blank" rel="noreferrer">{score.title}</a></td>
+          <td>{score.mods == null ? '—' : score.mods.filter(mod => !['CL', 'NM'].includes(mod.toUpperCase())).join(' ')}</td>
+          <td>{mapNumber(score.pp)}</td>
+        </>}
+        <td>{number(score.score)}</td><td>{accuracyText(score.accuracy)}</td><td>{score.max_combo == null ? '—' : number(score.max_combo)}</td>
+        {[['count_300', 'great'], ['count_100', 'ok'], ['count_50', 'meh'], ['count_miss', 'miss']].map(([legacy, modern]) => <td key={legacy}>{score.statistics[legacy] ?? score.statistics[modern] ?? 0}</td>)}
+        {!grouped && <td>{new Date(score.played_at).toLocaleString('zh-TW')}</td>}
+      </tr>)}
+      {(grouped ? visible.more : hasMore) && <tr className="osu-lazy-marker" ref={grouped ? visible.marker : marker} aria-hidden="true"><td colSpan={columns} /></tr>}
+    </tbody></table>{!scores.length && <p>暫無遊玩紀錄</p>}
+  </div>
 }
 
 function RoomHistory({ scores }: { scores: Score[] }) {
@@ -86,9 +106,10 @@ function RoomHistory({ scores }: { scores: Score[] }) {
     if (game) game.push(score)
     else games.set(score.game_id, [score])
   }
+  const visible = useLazyList(Array.from(games), String(scores[0]?.room_id ?? ''), 10)
   if (!games.size) return <p>暫無遊玩紀錄</p>
   return <div className="osu-game-history">
-    {Array.from(games, ([gameId, players]) => {
+    {visible.items.map(([gameId, players]) => {
       const song = players[0]
       return <details className="osu-game" key={gameId}>
         <summary><div><strong>{song.title}</strong><span>{new Date(song.played_at).toLocaleString('zh-TW')} · {players.length} 位玩家</span></div><ChevronDown size={18} aria-hidden="true" /></summary>
@@ -98,6 +119,7 @@ function RoomHistory({ scores }: { scores: Score[] }) {
         </div>
       </details>
     })}
+    {visible.more && <div className="osu-lazy-marker" ref={visible.marker} aria-hidden="true" />}
   </div>
 }
 
@@ -148,6 +170,7 @@ function RoomDetail({ data, mutate, busy, revision, remaining, operationError, c
     void refresh()
     return () => { active = false }
   }, [id, revision])
+  const visiblePlayers = useLazyList(detail?.room.players ?? [], String(id), 10)
   if (!detail || detail.room.id !== Number(id)) return <p>{error || '載入房間中…'}</p>
   const { room, scores } = detail
   const listedRoom = data.rooms.find(item => item.id === room.id)
@@ -176,10 +199,11 @@ function RoomDetail({ data, mutate, busy, revision, remaining, operationError, c
     {error && <p role="alert">{error}</p>}
     <h3>目前玩家（{room.players.length}）</h3>
     <div className="osu-table"><table><thead><tr><th>玩家</th><th>Mods</th><th>累積分數</th><th>平均準確度</th></tr></thead><tbody>
-      {room.players.map(player => {
+      {visiblePlayers.items.map(player => {
         const own = scores.filter(score => score.user_id === player.id)
-        return <tr key={player.id}><td><Link to={`/osu/records/${player.id}`}>{player.username}</Link></td><td>{player.mods?.length ? <div className="osu-mods">{player.mods.filter(mod => mod.toUpperCase() !== 'NM').map(mod => <span key={mod}>{mod}</span>)}</div> : null}</td><td>{number(total(own))}</td><td>{accuracyText(averageAccuracy(own))}</td></tr>
+        return <tr key={player.id}><td><Link to={`/osu/records/${player.id}`}>{player.username}</Link></td><td>{player.mods?.length ? <div className="osu-mods">{player.mods.filter(mod => !['NM', 'CL'].includes(mod.toUpperCase())).map(mod => <span key={mod}>{mod}</span>)}</div> : null}</td><td>{cumulativeScore(total(own))}</td><td>{accuracyText(averageAccuracy(own))}</td></tr>
       })}
+      {visiblePlayers.more && <tr className="osu-lazy-marker" ref={visiblePlayers.marker} aria-hidden="true"><td colSpan={4} /></tr>}
     </tbody></table>{!room.players.length && <p>目前沒有玩家資料</p>}</div>
     <h3>房間遊玩紀錄</h3><RoomHistory scores={scores} />
   </>
@@ -301,6 +325,7 @@ function PlaylistList({ data, busy, remaining, error, mutate, clearError }: Play
     const mapMatches = (map: MapEntry) => map.stars != null && map.stars >= lower && map.stars <= upper
     return nameMatches ? rangeMatches || playlist.maps.some(mapMatches) : matchingMaps.some(mapMatches)
   })
+  const visible = useLazyList(filtered, `${query}|${min}|${max}`, 10)
   return <>
     <div className="osu-heading"><h2>歌曲清單</h2><div className="osu-actions">
       <button disabled={busy} aria-haspopup="dialog" onClick={() => { clearError(); setDialogOpen(true) }}>新增清單</button>
@@ -309,10 +334,11 @@ function PlaylistList({ data, busy, remaining, error, mutate, clearError }: Play
     <PlaylistFilters query={query} min={min} max={max} placeholder="清單名稱或圖譜名稱" setQuery={setQuery} setMin={setMin} setMax={setMax} />
     {lower > upper && <p role="alert">最低星數不可大於最高星數</p>}
     <div className="osu-list">
-      {filtered.map(playlist => <Link className="osu-list-card osu-playlist-card" key={playlist.id} to={`/osu/playlists/${playlist.id}`}>
+      {visible.items.map(playlist => <Link className="osu-list-card osu-playlist-card" key={playlist.id} to={`/osu/playlists/${playlist.id}`}>
         <div className="osu-playlist-card-title"><strong>{playlist.name}</strong><span>創建者 {playlist.creator || '未記錄'}</span></div>
         <div className="osu-playlist-card-range"><span>星數範圍</span><strong>{starRangeText(playlist)}</strong></div>
       </Link>)}
+      {visible.more && <div className="osu-lazy-marker" ref={visible.marker} aria-hidden="true" />}
     </div>
     {!filtered.length && <p>{data.playlists.length ? '沒有符合的歌曲清單' : '目前沒有歌曲清單'}</p>}
     {dialogOpen && <PlaylistDialog busy={busy} error={error} mutate={mutate} onClose={() => setDialogOpen(false)} />}
@@ -332,12 +358,11 @@ function PlaylistDetail({ data, busy, remaining, error, mutate, clearError }: Pl
   const [max, setMax] = useState('')
   const [sort, setSort] = useState<MapSort>({ key: 'title', descending: false })
   const playlist = data.playlists.find(item => item.id === Number(id))
-  if (!playlist) return <h2>找不到歌曲清單</h2>
   const keyword = query.trim().toLocaleLowerCase()
   const lower = min === '' ? 0 : Number(min)
   const upper = max === '' ? Infinity : Number(max)
   const filteringStars = min !== '' || max !== ''
-  const filtered = playlist.maps.filter(map => {
+  const filtered = (playlist?.maps ?? []).filter(map => {
     if (lower > upper || lower < 0 || upper < 0) return false
     return map.title.toLocaleLowerCase().includes(keyword)
       && (!filteringStars || (map.stars != null && map.stars >= lower && map.stars <= upper))
@@ -351,6 +376,8 @@ function PlaylistDetail({ data, busy, remaining, error, mutate, clearError }: Pl
     return comparison * (sort.descending ? -1 : 1)
       || mapNameCollator.compare(a.title, b.title) || a.beatmap_id - b.beatmap_id
   })
+  const visible = useLazyList(filtered, `${id}|${query}|${min}|${max}|${sort.key}|${sort.descending}`)
+  if (!playlist) return <h2>找不到歌曲清單</h2>
   function sortableHeader(key: MapSortKey, label: string) {
     const active = sort.key === key
     const Icon = active ? (sort.descending ? ChevronDown : ChevronUp) : ArrowUpDown
@@ -379,7 +406,7 @@ function PlaylistDetail({ data, busy, remaining, error, mutate, clearError }: Pl
       {sortableHeader('title', '圖譜名稱')}<th>模式</th>{sortableHeader('stars', '星數')}{sortableHeader('total_length', '長度')}
       {sortableHeader('bpm', 'BPM')}{sortableHeader('cs', 'CS')}{sortableHeader('ar', 'AR')}{sortableHeader('od', 'OD')}{sortableHeader('hp', 'HP')}
       {playlist.can_edit && <th>操作</th>}</tr></thead><tbody>
-      {filtered.map(map => <tr key={map.beatmap_id}>
+      {visible.items.map(map => <tr key={map.beatmap_id}>
         <td><a className="osu-playlist-map" href={`https://osu.ppy.sh/beatmaps/${map.beatmap_id}`} target="_blank" rel="noreferrer">
           {map.cover && <img src={map.cover} alt="" loading="lazy" />}{map.title}
         </a></td>
@@ -389,6 +416,7 @@ function PlaylistDetail({ data, busy, remaining, error, mutate, clearError }: Pl
         {[map.bpm, map.cs, map.ar, map.od, map.hp].map((value, index) => <td key={index}>{mapNumber(value)}</td>)}
         {playlist.can_edit && <td><button type="button" className="osu-secondary-button" disabled={busy} aria-haspopup="dialog" onClick={() => { clearError(); setRemoveMap(map) }}>移除</button></td>}
       </tr>)}
+      {visible.more && <tr className="osu-lazy-marker" ref={visible.marker} aria-hidden="true"><td colSpan={playlist.can_edit ? 10 : 9} /></tr>}
     </tbody></table>{!filtered.length && <p>{playlist.maps.length ? '沒有符合的圖譜' : '清單目前沒有歌曲'}</p>}</div>
     {dialogOpen && playlist.can_edit && <PlaylistDialog playlist={playlist} busy={busy} error={error} mutate={mutate} onClose={() => setDialogOpen(false)} />}
     {addMapOpen && playlist.can_edit && <OsuDialog title="新增歌曲" busy={busy} onClose={() => setAddMapOpen(false)}>
@@ -517,14 +545,16 @@ type RankingRow = { user_id: number; username: string; value: number; detail: st
 function RankingTable({ title, valueLabel, detailLabel, rows, format }: {
   title: string; valueLabel: string; detailLabel: string; rows: RankingRow[]; format: (value: number) => string
 }) {
+  const visible = useLazyList(rows, title, 10)
   let rank = 0
   return <section className="osu-ranking-panel">
     <h3>{title}</h3>
     <div className="osu-table osu-ranking-table" tabIndex={rows.length > 5 ? 0 : undefined} aria-label={title}><table><thead><tr><th>排名</th><th>玩家</th><th>{valueLabel}</th><th>{detailLabel}</th></tr></thead><tbody>
-      {rows.map((row, index) => {
+      {visible.items.map((row, index) => {
         if (index === 0 || row.value !== rows[index - 1].value) rank = index + 1
         return <tr key={row.user_id}><td>{rank}</td><td><Link to={`/osu/records/${row.user_id}`}>{row.username}</Link></td><td><strong>{format(row.value)}</strong></td><td>{row.detail}</td></tr>
       })}
+      {visible.more && <tr className="osu-lazy-marker" ref={visible.marker} aria-hidden="true"><td colSpan={4} /></tr>}
     </tbody></table>{!rows.length && <p>暫無排行紀錄</p>}</div>
   </section>
 }
@@ -535,6 +565,7 @@ function Rankings({ revision, remaining, busy, refresh }: {
   const [data, setData] = useState<RankingData | null>(null)
   const [mapId, setMapId] = useState<number | null>(null)
   const [mapQuery, setMapQuery] = useState('')
+  const [mapOptionLimit, setMapOptionLimit] = useState(40)
   const [mapData, setMapData] = useState<{ id: number; result: MapRankingData } | null>(null)
   const [error, setError] = useState('')
   const [mapError, setMapError] = useState('')
@@ -560,6 +591,10 @@ function Rankings({ revision, remaining, busy, refresh }: {
 
   const players = data?.players ?? []
   const maps = data?.maps ?? []
+  const filteredMaps = maps.filter(map => {
+    const searchable = `${map.title} ${map.beatmap_id}`.toLocaleLowerCase()
+    return mapQuery.trim().toLocaleLowerCase().split(/\s+/).every(keyword => searchable.includes(keyword))
+  })
   const selectedMap = maps.find(map => map.beatmap_id === mapId)
   const mapResult = mapData?.id === mapId ? mapData.result : null
   const totalRows = players.map(player => ({ user_id: player.user_id, username: player.username, value: player.total_score, detail: number(player.plays) }))
@@ -578,27 +613,25 @@ function Rankings({ revision, remaining, busy, refresh }: {
     {data && <>
       <h3>玩家排行</h3>
       <div className="osu-ranking-grid">
-        <RankingTable title="總分數排行" valueLabel="累積分數" detailLabel="遊玩場次" rows={totalRows} format={number} />
+        <RankingTable title="總分數排行" valueLabel="累積分數" detailLabel="遊玩場次" rows={totalRows} format={cumulativeScore} />
         <RankingTable title="平均準確度排行" valueLabel="平均準確度" detailLabel="紀錄場次" rows={averageRows} format={accuracyText} />
       </div>
       <h3>圖譜排行</h3>
       <div className="osu-ranking-map-picker">
         <label htmlFor={mapInputId}>選擇圖譜</label>
         <Select<RankedMap> inputId={mapInputId} instanceId={mapInputId} className="osu-member-select" classNamePrefix="osu-member"
-          options={maps} value={selectedMap ?? null} inputValue={mapQuery}
-          onInputChange={(value, meta) => { if (meta.action === 'input-change' || meta.action === 'menu-close') setMapQuery(value) }}
-          onChange={map => { setMapId(map?.beatmap_id ?? null); setMapQuery('') }}
+          options={filteredMaps.slice(0, mapOptionLimit)} value={selectedMap ?? null} inputValue={mapQuery}
+          onInputChange={(value, meta) => { if (meta.action === 'input-change' || meta.action === 'menu-close') { setMapQuery(value); setMapOptionLimit(40) } }}
+          onChange={map => { setMapId(map?.beatmap_id ?? null); setMapQuery(''); setMapOptionLimit(40) }}
           getOptionValue={map => String(map.beatmap_id)} getOptionLabel={map => `${map.title}${map.stars == null ? '' : ` · ${mapNumber(map.stars)}★`}`}
-          filterOption={(option, input) => {
-            const searchable = `${option.data.title} ${option.data.beatmap_id}`.toLocaleLowerCase()
-            return input.trim().toLocaleLowerCase().split(/\s+/).every(keyword => searchable.includes(keyword))
-          }}
+          filterOption={null}
+          onMenuScrollToBottom={() => setMapOptionLimit(limit => limit + 40)}
           placeholder="輸入圖譜名稱或 ID" noOptionsMessage={() => '沒有符合的圖譜'} isSearchable openMenuOnFocus openMenuOnClick />
       </div>
       {selectedMap && <p><a href={`https://osu.ppy.sh/beatmaps/${selectedMap.beatmap_id}`} target="_blank" rel="noreferrer">查看圖譜</a></p>}
       {mapError && <p className="osu-error" role="alert">{mapError}</p>}
       {selectedMap && !mapResult && !mapError && <p>載入圖譜排行中…</p>}
-      {mapResult && <div className="osu-ranking-grid">
+      {mapResult && <div className="osu-ranking-grid" key={mapId}>
         <RankingTable title="最高分數排行" valueLabel="分數" detailLabel="準確率" rows={scoreRows} format={number} />
         <RankingTable title="最高準確度排行" valueLabel="準確率" detailLabel="分數" rows={accuracyRows} format={accuracyText} />
       </div>}
@@ -607,6 +640,13 @@ function Rankings({ revision, remaining, busy, refresh }: {
   </>
 }
 
+type PlayerSummary = {
+  plays: number; total_score: number; average_accuracy: number | null
+  count_300: number; count_100: number; count_50: number; count_miss: number
+}
+type PlayerHistoryPage = { scores: Score[]; summary: PlayerSummary | null; nextOffset: number | null }
+type PlayerSync = { status: 'running' | 'done' | 'error'; error: string | null }
+
 function Records({ data }: { data: Overview }) {
   const { id } = useParams()
   const navigate = useNavigate()
@@ -614,31 +654,136 @@ function Records({ data }: { data: Overview }) {
   const selectedId = id || (linkedId == null ? '' : String(linkedId))
   const players = linkedId != null && !data.players.some(player => player.user_id === linkedId)
     ? [{ user_id: linkedId, username: data.account!.osu_username, plays: 0 }, ...data.players] : data.players
+  const [selectedMode, setSelectedMode] = useState<string | null>('osu')
+  const [syncRevision, setSyncRevision] = useState(0)
+  const modeQuery = selectedMode == null ? '' : '&mode=' + encodeURIComponent(selectedMode)
   const [scores, setScores] = useState<Score[]>([])
+  const [summary, setSummary] = useState<PlayerSummary | null>(null)
+  const [nextOffset, setNextOffset] = useState<number | null>(null)
+  const [loadingMore, setLoadingMore] = useState(false)
+  const [pageError, setPageError] = useState(false)
   const [error, setError] = useState('')
+  const generation = useRef(0)
+  const loadingRef = useRef(false)
+  const historyKey = useRef('')
+  const loadedCount = useRef(0)
+
   useEffect(() => {
     let active = true
-    setScores([]); setError('')
-    if (selectedId) api<{ scores: Score[] }>('/players/' + selectedId).then(result => { if (active) setScores(result.scores) }).catch(e => { if (active) setError(String(e)) })
-    return () => { active = false }
-  }, [selectedId])
+    const version = ++generation.current
+    const key = selectedId + modeQuery
+    const sameHistory = historyKey.current === key
+    historyKey.current = key
+    const targetCount = sameHistory ? Math.max(20, loadedCount.current) : 20
+    loadingRef.current = true
+    setLoadingMore(true); setPageError(false)
+    if (!sameHistory) {
+      loadedCount.current = 0
+      setScores([]); setSummary(null); setNextOffset(null)
+    }
+    async function refreshHistory() {
+      try {
+        const rows: Score[] = []
+        let firstSummary: PlayerSummary | null = null
+        let offset: number | null = 0
+        while (offset != null && rows.length < targetCount) {
+          const limit = Math.min(100, targetCount - rows.length)
+          const page: PlayerHistoryPage = await api<PlayerHistoryPage>(
+            `/players/${selectedId}?limit=${limit}&offset=${offset}${modeQuery}`)
+          if (!active || generation.current !== version) return
+          if (offset === 0) firstSummary = page.summary
+          rows.push(...page.scores)
+          offset = page.nextOffset
+        }
+        loadedCount.current = rows.length
+        setScores(rows); setSummary(firstSummary); setNextOffset(offset)
+      } catch (cause) {
+        if (active) setError(String(cause))
+      } finally {
+        if (active && generation.current === version) {
+          loadingRef.current = false
+          setLoadingMore(false)
+        }
+      }
+    }
+    if (selectedId) void refreshHistory()
+    else { loadingRef.current = false; setLoadingMore(false) }
+    return () => { active = false; generation.current++ }
+  }, [selectedId, modeQuery, syncRevision])
+
+  useEffect(() => {
+    let active = true
+    let timer: number
+    setError('')
+    if (!selectedId) return
+    const path = '/players/' + selectedId
+    async function waitForSync() {
+      try {
+        const result = await api<{ sync: PlayerSync | null }>(path + '/sync')
+        if (!active) return
+        if (result.sync?.status === 'running') {
+          timer = window.setTimeout(waitForSync, 1500)
+          return
+        }
+        setSyncRevision(revision => revision + 1)
+        if (result.sync?.error) setError(result.sync.error)
+      } catch (cause) { if (active) setError(String(cause)) }
+    }
+    api(path + '/sync', {}, data.csrfToken).then(() => {
+      if (active) timer = window.setTimeout(waitForSync, 1000)
+    }).catch(cause => { if (active) setError(String(cause)) })
+    return () => { active = false; clearTimeout(timer) }
+  }, [selectedId, data.csrfToken])
+
+  const loadMore = useCallback(async () => {
+    if (!selectedId || nextOffset == null || loadingRef.current) return
+    const version = generation.current
+    loadingRef.current = true
+    setLoadingMore(true); setPageError(false)
+    try {
+      const page = await api<PlayerHistoryPage>(`/players/${selectedId}?limit=20&offset=${nextOffset}${modeQuery}`)
+      if (generation.current !== version) return
+      setScores(previous => {
+        const seen = new Set(previous.map(score => score.record_id))
+        return [...previous, ...page.scores.filter(score => !seen.has(score.record_id))]
+      })
+      loadedCount.current += page.scores.length
+      setNextOffset(page.nextOffset)
+    } catch (cause) {
+      if (generation.current === version) { setError(String(cause)); setPageError(true) }
+    } finally {
+      if (generation.current === version) { loadingRef.current = false; setLoadingMore(false) }
+    }
+  }, [selectedId, nextOffset, modeQuery])
+
   const stats = [
-    ['遊玩次數', number(scores.length)],
-    ['累積分數', number(total(scores))],
-    ['平均準確度', accuracyText(averageAccuracy(scores))],
-    ['300', number(hits(scores, 'count_300', 'great'))],
-    ['100', number(hits(scores, 'count_100', 'ok'))],
-    ['50', number(hits(scores, 'count_50', 'meh'))],
-    ['Miss', number(hits(scores, 'count_miss', 'miss'))],
+    ['遊玩次數', number(summary?.plays ?? 0)],
+    ['累積分數', cumulativeScore(summary?.total_score ?? 0)],
+    ['平均準確度', accuracyText(summary?.average_accuracy)],
+    ['300', number(summary?.count_300 ?? 0)],
+    ['100', number(summary?.count_100 ?? 0)],
+    ['50', number(summary?.count_50 ?? 0)],
+    ['Miss', number(summary?.count_miss ?? 0)],
   ]
-  return <><h2>玩家紀錄</h2><label>選擇玩家<select value={selectedId} onChange={e => navigate('/osu/records/' + e.target.value)}>{linkedId == null && <option value="">請選擇</option>}{players.map(player => <option value={player.user_id} key={player.user_id}>{player.username}</option>)}</select></label>
+  return <><h2>玩家紀錄</h2><label>選擇玩家<select value={selectedId} onChange={event => navigate('/osu/records/' + event.target.value)}>
+    {linkedId == null && <option value="">請選擇</option>}
+    {selectedId && !players.some(player => String(player.user_id) === selectedId) && <option value={selectedId}>#{selectedId}</option>}
+    {players.map(player => <option value={player.user_id} key={player.user_id}>{player.username}</option>)}</select></label>
     {error && <p role="alert">{error}</p>}
-    {selectedId && <><div className="osu-stats">{stats.map(([label, value]) => <div key={label}><span>{label}</span><strong>{value}</strong></div>)}</div><h3>近期遊玩圖譜與歷史成績</h3><ScoreTable scores={scores} /></>}
+    {selectedId && <><div className="osu-stats">{stats.map(([label, value]) => <div key={label}><span>{label}</span><strong>{value}</strong></div>)}</div>
+      <div className="osu-heading"><h3>近期遊玩圖譜與歷史成績</h3>
+        <div className="osu-history-mode-filter"><Select isClearable className="osu-member-select" classNamePrefix="osu-member"
+          aria-label="遊玩模式" placeholder="所有模式" options={modeOptions}
+          value={modeOptions.find(option => option.value === selectedMode) ?? null}
+          onChange={option => setSelectedMode(option?.value ?? null)} /></div>
+      </div><ScoreTable scores={scores} hasMore={nextOffset != null && !loadingMore && !pageError} onLoadMore={loadMore} />
+      {pageError && <button onClick={() => void loadMore()}>重新載入更多紀錄</button>}</>}
   </>
 }
 
 export default function Osu() {
   const [data, setData] = useState<Overview | null>(null)
+  const visibleRooms = useLazyList(data?.rooms ?? [], 'rooms', 10)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const [revision, setRevision] = useState(0)
@@ -794,13 +939,13 @@ export default function Osu() {
           </div>
         </form>
       </OsuDialog>}
-      <div className="osu-list">{data.rooms.map(room => {
+      <div className="osu-list">{visibleRooms.items.map(room => {
         const playlist = data.playlists.find(item => item.id === room.playlist_id)
         return <article className="osu-list-card" key={room.id}>
           <Link className="osu-room-link" to={`/osu/rooms/${room.id}`}><strong>{room.name}</strong><span>#{room.id} · {room.status} · {room.players.length} 位玩家{room.owner_name && ` · 監聽者 ${room.owner_name}`}</span></Link>
           <div className="osu-room-playlist"><span>歌曲清單 </span>{playlist ? <Link to={`/osu/playlists/${playlist.id}`}>{playlist.name}</Link> : <span>未指定</span>}</div>
         </article>
-      })}</div>{!data.rooms.length && <p>目前沒有監聽房間</p>}</>} />
+      })}{visibleRooms.more && <div className="osu-lazy-marker" ref={visibleRooms.marker} aria-hidden="true" />}</div>{!data.rooms.length && <p>目前沒有監聽房間</p>}</>} />
       <Route path="rooms/:id" element={<RoomDetail data={data} mutate={mutate} busy={busy} revision={revision} remaining={remaining} operationError={error} clearError={() => setError('')} />} />
       <Route path="playlists" element={<PlaylistList data={data} mutate={mutate} busy={busy} remaining={remaining} error={error} clearError={() => setError('')} />} />
       <Route path="playlists/:id" element={<PlaylistDetail data={data} mutate={mutate} busy={busy} remaining={remaining} error={error} clearError={() => setError('')} />} />
