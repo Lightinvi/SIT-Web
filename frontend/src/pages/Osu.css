@@ -122,10 +122,15 @@
 .osu-history-table th, .osu-history-table td { height: 44px; line-height: 20px; padding: 8px 12px; }
 .osu-history-table td:nth-child(2) { min-width: 180px; max-width: 280px; }
 .osu-history-song { display: block; max-width: 256px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.osu-history-mode-filter { min-width: 220px; max-width: 100%; }
+.osu-history-mode-filter { flex: 1 1 180px; min-width: 0; }
+.osu-history-status-filter { flex: 1 1 135px; min-width: 0; }
 .osu-lazy-marker { min-height: 1px; height: 1px; }
 .osu-table tr.osu-lazy-marker td { height: 1px; padding: 0; border: 0; line-height: 0; }
 
 .osu-player-overview { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .osu-player-totals { grid-template-columns: repeat(auto-fit, minmax(115px, 1fr)); }
 @media (max-width: 540px) { .osu-player-overview { grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); } }
+
+.osu-history-filters { display: flex; flex-wrap: nowrap; justify-content: flex-end; margin-left: auto; width: min(100%, 450px); }
+.osu-history-filters button { flex-shrink: 0; white-space: nowrap; }
+.osu-history-filters .osu-member-select { margin-top: 0; }

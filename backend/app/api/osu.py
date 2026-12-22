@@ -580,6 +580,12 @@ def player(uid):
     if modes:
         condition += " AND COALESCE(mode,'unknown') IN (" + ','.join('?' for _ in modes) + ')'
         params.extend(modes)
+    status = request.args.get('status')
+    if status not in (None, 'completed', 'incomplete'):
+        raise ValueError('無效的完成狀態')
+    if status:
+        condition += ' AND passed=?'
+        params.append(int(status == 'completed'))
     with transaction() as tx:
         ensure_schema(tx)
         history = scores(tx, condition, params, limit=limit + 1 if limit is not None else None, offset=offset)
@@ -589,7 +595,7 @@ def player(uid):
             COALESCE(SUM(COALESCE(json_extract(statistics,'$.count_100'),json_extract(statistics,'$.ok'),0)),0) AS count_100,
             COALESCE(SUM(COALESCE(json_extract(statistics,'$.count_50'),json_extract(statistics,'$.meh'),0)),0) AS count_50,
             COALESCE(SUM(COALESCE(json_extract(statistics,'$.count_miss'),json_extract(statistics,'$.miss'),0)),0) AS count_miss
-            FROM osu_recorded_scores WHERE user_id=?""", (uid,))[0] if offset == 0 else None
+            FROM osu_recorded_scores WHERE user_id=? AND passed=1""", (uid,))[0] if offset == 0 else None
         if summary is not None:
             profile = tx.query('SELECT global_rank,country_rank,pp FROM osu_player_statistics WHERE user_id=? AND mode=?',
                                (uid, modes[0])) if len(modes) == 1 else []

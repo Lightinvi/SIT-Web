@@ -8,7 +8,7 @@ from uuid import uuid4
 import threading
 
 from app.services.osu import (OsuAPI, enrich_match_score, ensure_schema, match_pages,
-                             match_score_attributes, map_title, score_ids, score_mode, score_mods, store_beatmap)
+                             match_score_attributes, map_title, score_ids, score_mode, score_mods, score_passed, store_beatmap)
 
 MODES = ('osu', 'taiko', 'fruits', 'mania')
 SYNC_TIMEOUT = 600
@@ -48,7 +48,7 @@ def profile_score(uid, username, mode, score):
     return (source_key, uid, username, bid, map_title(beatmap), played, value,
             json.dumps(score.get('statistics') or {}), score.get('accuracy'), score.get('max_combo'),
             mode, json.dumps(mods) if mods is not None else None, score.get('pp'),
-            play_type, api_id, legacy_id), beatmap
+            play_type, api_id, legacy_id, score_passed(score)), beatmap
 
 
 def import_page(sql, uid, token, username, mode, page):
@@ -64,13 +64,14 @@ def import_page(sql, uid, token, username, mode, page):
             keys.add(values[0])
             tx.execute("""INSERT INTO osu_profile_scores
                 (source_key,user_id,username,beatmap_id,title,played_at,score,statistics,accuracy,
-                 max_combo,mode,mods,pp,play_type,api_score_id,legacy_score_id)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                 max_combo,mode,mods,pp,play_type,api_score_id,legacy_score_id,passed)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(source_key) DO UPDATE SET
                 username=excluded.username,title=excluded.title,score=excluded.score,statistics=excluded.statistics,
                 accuracy=COALESCE(excluded.accuracy,osu_profile_scores.accuracy),
                 max_combo=COALESCE(excluded.max_combo,osu_profile_scores.max_combo),
                 mods=COALESCE(excluded.mods,osu_profile_scores.mods),pp=COALESCE(excluded.pp,osu_profile_scores.pp),
+                passed=COALESCE(excluded.passed,osu_profile_scores.passed),
                 play_type=CASE WHEN excluded.play_type='multi' THEN 'multi' ELSE osu_profile_scores.play_type END""", values)
             # User score responses may include only a compact beatmap. Do not replace richer cached metadata.
             if beatmap.get('beatmapset') and beatmap.get('total_length') is not None and not tx.query('SELECT 1 FROM osu_beatmaps WHERE id=?', (beatmap['id'],)):

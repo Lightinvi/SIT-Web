@@ -103,9 +103,14 @@ def ensure_schema(tx):
     for column, kind in (('accuracy', 'REAL'), ('max_combo', 'INTEGER'), ('mode', 'TEXT'),
                          ('mods', 'TEXT'), ('pp', 'REAL'), ('api_score_id', 'TEXT'),
                          ('legacy_score_id', 'TEXT'), ('game_started_at', 'TEXT'),
-                         ('metadata_checked', 'INTEGER NOT NULL DEFAULT 0')):
+                         ('metadata_checked', 'INTEGER NOT NULL DEFAULT 0'), ('passed', 'INTEGER')):
         if column not in score_columns:
             tx.execute(f'ALTER TABLE osu_scores ADD COLUMN {column} {kind}')
+    if 'passed' not in score_columns:
+        tx.execute('UPDATE osu_scores SET metadata_checked=0')
+    profile_columns = {column['name'] for column in tx.query('PRAGMA table_info(osu_profile_scores)')}
+    if 'passed' not in profile_columns:
+        tx.execute('ALTER TABLE osu_profile_scores ADD COLUMN passed INTEGER')
     if not {'accuracy', 'max_combo'}.issubset(score_columns):
         # Revisit existing matches once to populate newly recorded score attributes.
         tx.execute('UPDATE osu_rooms SET synced_at=NULL')
@@ -113,13 +118,14 @@ def ensure_schema(tx):
         SELECT 'multi:' || m.room_id || ':' || m.game_id || ':' || m.user_id AS record_id,
             m.room_id,m.game_id,m.user_id,m.username,m.beatmap_id,m.title,m.played_at,m.score,
             m.statistics,m.accuracy,m.max_combo,'multi' AS play_type,
-            COALESCE(m.mode,p.mode) AS mode,COALESCE(m.mods,p.mods) AS mods,COALESCE(m.pp,p.pp) AS pp
+            COALESCE(m.mode,p.mode) AS mode,COALESCE(m.mods,p.mods) AS mods,COALESCE(m.pp,p.pp) AS pp,
+            COALESCE(m.passed,p.passed,CASE WHEN COALESCE(m.pp,p.pp) IS NOT NULL THEN 1 ELSE 0 END) AS passed
         FROM osu_scores m LEFT JOIN osu_profile_scores p ON p.source_key=(
             SELECT p.source_key FROM osu_profile_scores p WHERE {PROFILE_MATCH}
             ORDER BY p.played_at DESC,p.source_key LIMIT 1)
         UNION ALL
         SELECT 'profile:' || p.source_key,0,0,p.user_id,p.username,p.beatmap_id,p.title,p.played_at,p.score,
-            p.statistics,p.accuracy,p.max_combo,p.play_type,p.mode,p.mods,p.pp
+            p.statistics,p.accuracy,p.max_combo,p.play_type,p.mode,p.mods,p.pp,COALESCE(p.passed,CASE WHEN p.pp IS NOT NULL THEN 1 ELSE 0 END)
         FROM osu_profile_scores p
         WHERE NOT EXISTS(SELECT 1 FROM osu_scores m WHERE {PROFILE_MATCH})
     """.strip()
@@ -247,20 +253,27 @@ def score_ids(score):
     return (str(api_id) if api_id else None, str(legacy_id) if legacy_id else None)
 
 
+def score_passed(score):
+    for value in (score.get('passed'), (score.get('match') or {}).get('pass')):
+        if isinstance(value, (bool, int)) and value in (0, 1):
+            return int(value)
+    return None
+
+
 def match_score_attributes(score, game):
     mods = score_mods(score.get('mods'))
     game_mods = score_mods(game.get('mods'))
     combined = None if mods is None and game_mods is None else json.dumps(list(dict.fromkeys((game_mods or []) + (mods or []))))
     api_id, legacy_id = score_ids(score)
     return (score.get('accuracy'), score.get('max_combo'), score_mode(score, score_mode(game)), combined,
-            score.get('pp'), api_id, legacy_id, game.get('start_time'))
+            score.get('pp'), api_id, legacy_id, game.get('start_time'), score_passed(score))
 
 
 def enrich_match_score(tx, room_id, game_id, user_id, attributes):
     tx.execute('''UPDATE osu_scores SET accuracy=COALESCE(?,accuracy),max_combo=COALESCE(?,max_combo),
         mode=COALESCE(?,mode),mods=COALESCE(?,mods),pp=COALESCE(?,pp),
         api_score_id=COALESCE(?,api_score_id),legacy_score_id=COALESCE(?,legacy_score_id),
-        game_started_at=COALESCE(?,game_started_at),metadata_checked=1
+        game_started_at=COALESCE(?,game_started_at),passed=COALESCE(?,passed),metadata_checked=1
         WHERE room_id=? AND game_id=? AND user_id=?''', (*attributes, room_id, game_id, user_id))
 
 def match_pages(api, room_id, synced_at=None, cancel=None):
@@ -319,8 +332,8 @@ def sync_match(sql, api, room, *, existing_only=False, cancel=None):
                         continue
                     tx.execute("""INSERT INTO osu_scores
                         (room_id,game_id,user_id,username,beatmap_id,title,played_at,score,statistics,accuracy,max_combo,
-                         mode,mods,pp,api_score_id,legacy_score_id,game_started_at,metadata_checked)
-                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)
+                         mode,mods,pp,api_score_id,legacy_score_id,game_started_at,passed,metadata_checked)
+                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)
                         ON CONFLICT(room_id,game_id,user_id) DO UPDATE SET
                         username=excluded.username, score=excluded.score, statistics=excluded.statistics,
                         title=excluded.title, accuracy=COALESCE(excluded.accuracy,osu_scores.accuracy),
@@ -328,7 +341,8 @@ def sync_match(sql, api, room, *, existing_only=False, cancel=None):
                         mode=COALESCE(excluded.mode,osu_scores.mode),mods=COALESCE(excluded.mods,osu_scores.mods),
                         pp=COALESCE(excluded.pp,osu_scores.pp),api_score_id=COALESCE(excluded.api_score_id,osu_scores.api_score_id),
                         legacy_score_id=COALESCE(excluded.legacy_score_id,osu_scores.legacy_score_id),
-                        game_started_at=COALESCE(excluded.game_started_at,osu_scores.game_started_at),metadata_checked=1""",
+                        game_started_at=COALESCE(excluded.game_started_at,osu_scores.game_started_at),
+                        passed=COALESCE(excluded.passed,osu_scores.passed),metadata_checked=1""",
                         (room['id'], game['id'], score['user_id'], users.get(score['user_id'], str(score['user_id'])),
                          game['beatmap_id'], map_title(game.get('beatmap')), game['end_time'],
                          score.get('score', score.get('total_score', 0)), json.dumps(score.get('statistics') or {}), *attributes))

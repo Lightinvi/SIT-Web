@@ -62,6 +62,11 @@ const mapNumber = (value: number | null | undefined) => value == null ? '—' : 
 const mapDuration = (value: number | null | undefined) => value == null ? '—' : `${Math.floor(value / 60)} 分 ${value % 60} 秒`
 const modeNames: Record<string, string> = { osu: 'osu!', taiko: 'osu!taiko', fruits: 'osu!catch', mania: 'osu!mania' }
 const modeOptions = Object.entries(modeNames).map(([value, label]) => ({ value, label }))
+const statusOptions = [
+  { value: '', label: '所有狀態' },
+  { value: 'completed', label: '完成' },
+  { value: 'incomplete', label: '未完成' },
+] as const
 const total = (scores: Score[]) => scores.reduce((sum, score) => sum + score.score, 0)
 
 const accuracyText = (value: number | null | undefined) => value == null ? '—' : `${(value * 100).toFixed(2)}%`
@@ -662,9 +667,19 @@ function Records({ data }: { data: Overview }) {
   const selectedId = id || (linkedId == null ? '' : String(linkedId))
   const players = linkedId != null && !data.players.some(player => player.user_id === linkedId)
     ? [{ user_id: linkedId, username: data.account!.osu_username, plays: 0 }, ...data.players] : data.players
+  const playerInputId = useId()
+  const playerOptions = players.map(player => ({ value: String(player.user_id), label: player.username }))
+  if (selectedId && !playerOptions.some(option => option.value === selectedId)) {
+    playerOptions.push({ value: selectedId, label: '#' + selectedId })
+  }
+  if (linkedId == null) playerOptions.unshift({ value: '', label: '請選擇' })
   const [selectedMode, setSelectedMode] = useState<string | null>('osu')
+  const [selectedStatus, setSelectedStatus] = useState<'completed' | 'incomplete' | ''>('completed')
   const [syncRevision, setSyncRevision] = useState(0)
-  const modeQuery = selectedMode == null ? '' : '&mode=' + encodeURIComponent(selectedMode)
+  const [refreshRequest, setRefreshRequest] = useState(0)
+  const [syncing, setSyncing] = useState(false)
+  const modeQuery = (selectedMode == null ? '' : '&mode=' + encodeURIComponent(selectedMode)) +
+    (selectedStatus ? '&status=' + selectedStatus : '')
   const [scores, setScores] = useState<Score[]>([])
   const [summary, setSummary] = useState<PlayerSummary | null>(null)
   const [nextOffset, setNextOffset] = useState<number | null>(null)
@@ -723,6 +738,7 @@ function Records({ data }: { data: Overview }) {
     let active = true
     let timer: number
     setError('')
+    setSyncing(Boolean(selectedId))
     if (!selectedId) return
     const path = '/players/' + selectedId
     async function waitForSync() {
@@ -734,14 +750,15 @@ function Records({ data }: { data: Overview }) {
           return
         }
         setSyncRevision(revision => revision + 1)
+        setSyncing(false)
         if (result.sync?.error) setError(result.sync.error)
-      } catch (cause) { if (active) setError(String(cause)) }
+      } catch (cause) { if (active) { setError(String(cause)); setSyncing(false) } }
     }
     api(path + '/sync', {}, data.csrfToken).then(() => {
       if (active) timer = window.setTimeout(waitForSync, 1000)
-    }).catch(cause => { if (active) setError(String(cause)) })
+    }).catch(cause => { if (active) { setError(String(cause)); setSyncing(false) } })
     return () => { active = false; clearTimeout(timer) }
-  }, [selectedId, data.csrfToken])
+  }, [selectedId, data.csrfToken, refreshRequest])
 
   const loadMore = useCallback(async () => {
     if (!selectedId || nextOffset == null || loadingRef.current) return
@@ -776,18 +793,27 @@ function Records({ data }: { data: Overview }) {
     ['50', number(summary?.count_50 ?? 0)],
     ['MISS', number(summary?.count_miss ?? 0)],
   ]
-  return <><h2>玩家紀錄</h2><label>選擇玩家<select value={selectedId} onChange={event => navigate('/osu/records/' + event.target.value)}>
-    {linkedId == null && <option value="">請選擇</option>}
-    {selectedId && !players.some(player => String(player.user_id) === selectedId) && <option value={selectedId}>#{selectedId}</option>}
-    {players.map(player => <option value={player.user_id} key={player.user_id}>{player.username}</option>)}</select></label>
+  return <><h2>玩家紀錄</h2>
+    <label htmlFor={playerInputId}>選擇玩家</label>
+    <Select inputId={playerInputId} instanceId={playerInputId} className="osu-member-select" classNamePrefix="osu-member"
+      options={playerOptions} value={playerOptions.find(option => option.value === selectedId) ?? null}
+      placeholder="請選擇玩家" onChange={option => navigate('/osu/records/' + (option?.value ?? ''))} />
+
     {error && <p role="alert">{error}</p>}
     {selectedId && <><div className="osu-stats osu-player-overview">{stats.slice(0, 4).map(([label, value]) => <div key={label}><span>{label}</span><strong>{value}</strong></div>)}</div>
       <div className="osu-stats osu-player-totals">{stats.slice(4).map(([label, value]) => <div key={label}><span>{label}</span><strong>{value}</strong></div>)}</div>
       <div className="osu-heading"><h3>近期遊玩圖譜與歷史成績</h3>
+        <div className="osu-actions osu-history-filters">
+        <div className="osu-history-status-filter"><Select className="osu-member-select" classNamePrefix="osu-member"
+          aria-label="完成狀態" options={statusOptions}
+          value={statusOptions.find(option => option.value === selectedStatus) ?? statusOptions[0]}
+          onChange={option => setSelectedStatus(option?.value ?? '')} /></div>
         <div className="osu-history-mode-filter"><Select isClearable className="osu-member-select" classNamePrefix="osu-member"
           aria-label="遊玩模式" placeholder="所有模式" options={modeOptions}
           value={modeOptions.find(option => option.value === selectedMode) ?? null}
           onChange={option => setSelectedMode(option?.value ?? null)} /></div>
+        <button disabled={syncing} onClick={() => setRefreshRequest(request => request + 1)}><RefreshCw size={16} />刷新</button>
+        </div>
       </div><ScoreTable scores={scores} hasMore={nextOffset != null && !loadingMore && !pageError} onLoadMore={loadMore} />
       {pageError && <button onClick={() => void loadMore()}>重新載入更多紀錄</button>}</>}
   </>

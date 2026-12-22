@@ -389,6 +389,39 @@ class OsuTests(unittest.TestCase):
                 rows = tx.query('SELECT play_type,pp FROM osu_recorded_scores ORDER BY played_at')
                 self.assertEqual(rows, [{'play_type': 'multi', 'pp': 25.0}, {'play_type': 'solo', 'pp': 25.0}])
 
+    def test_player_completion_filter_and_summary(self):
+        from app.services.osu_player_scores import import_page
+
+        with tempfile.TemporaryDirectory() as directory:
+            app = create_app({'TESTING': True, 'SECRET_KEY': 'test',
+                              'SQL_DATABASE_PATH': str(Path(directory) / 'test.db'), 'LOG_DIRECTORY': directory})
+            sql = app.extensions['sql']
+            with sql.transaction(immediate=True) as tx:
+                ensure_schema(tx)
+                tx.execute("INSERT INTO osu_player_sync VALUES (10,'token','running',0,NULL,NULL)")
+            base = {'user_id': 10, 'beatmap_id': 34, 'ended_at': '2026-12-21T17:47:51Z',
+                    'legacy_total_score': 1000, 'accuracy': .95, 'ruleset_id': 0,
+                    'statistics': {'great': 20, 'miss': 2}}
+            import_page(sql, 10, 'token', 'Player', 'osu', [
+                {**base, 'id': 1, 'passed': True},
+                {**base, 'id': 2, 'passed': False, 'pp': 25},
+                {**base, 'id': 3, 'pp': 0},
+                {**base, 'id': 4},
+                {**base, 'id': 5, 'match': {'pass': 1}},
+            ])
+            client = app.test_client()
+            with patch('app.api.osu.current_user', return_value={'id': '1'}):
+                completed = client.get('/api/osu/players/10?status=completed').json
+                incomplete = client.get('/api/osu/players/10?status=incomplete').json
+                self.assertEqual(len(completed['scores']), 3)
+                self.assertEqual(len(incomplete['scores']), 2)
+                self.assertEqual(completed['summary'], incomplete['summary'])
+                self.assertEqual(completed['summary']['plays'], 3)
+                self.assertEqual(completed['summary']['total_score'], 3000)
+                self.assertEqual(completed['summary']['count_300'], 60)
+                self.assertEqual(completed['summary']['count_miss'], 6)
+                self.assertEqual(client.get('/api/osu/players/10?status=invalid').status_code, 400)
+
     def test_closed_room_combo_backfill_only_updates_recorded_scores(self):
         with tempfile.TemporaryDirectory() as directory:
             sql = SQLManager(str(Path(directory) / 'old.db'))
