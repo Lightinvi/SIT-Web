@@ -15,6 +15,7 @@ from app.services.osu_irc import credential_current, decrypt_password, set_conne
 
 # Match public profile scores to previously recorded multiplayer rounds. Older
 # match records lack score IDs, so use the map, score and play time as a fallback.
+# Profile scores and match completion timestamps can differ by several seconds.
 PROFILE_MATCH = """
     m.user_id=p.user_id AND m.beatmap_id=p.beatmap_id
     AND (m.mode IS NULL OR m.mode=p.mode)
@@ -22,15 +23,17 @@ PROFILE_MATCH = """
         (m.api_score_id IS NOT NULL AND m.api_score_id=p.api_score_id)
         OR (m.legacy_score_id IS NOT NULL AND m.legacy_score_id=p.legacy_score_id)
         OR (
-            ((m.score=p.score AND (m.score>0 OR m.game_started_at IS NOT NULL
+            (m.api_score_id IS NULL OR p.api_score_id IS NULL OR m.api_score_id=p.api_score_id)
+            AND (m.legacy_score_id IS NULL OR p.legacy_score_id IS NULL OR m.legacy_score_id=p.legacy_score_id)
+            AND ((m.score=p.score AND (m.score>0 OR m.game_started_at IS NOT NULL
                 OR ABS(julianday(m.played_at)-julianday(p.played_at))<=2.0/86400))
              OR (m.game_started_at IS NOT NULL AND m.accuracy IS NOT NULL
                 AND p.accuracy IS NOT NULL AND ABS(m.accuracy-p.accuracy)<0.00001
                 AND m.max_combo IS NOT NULL AND m.max_combo=p.max_combo))
             AND (m.max_combo IS NULL OR p.max_combo IS NULL OR m.max_combo=p.max_combo)
             AND (m.accuracy IS NULL OR p.accuracy IS NULL OR ABS(m.accuracy-p.accuracy)<0.0001)
-            AND julianday(p.played_at)<=julianday(m.played_at)+5.0/86400
-            AND julianday(p.played_at)>=COALESCE(julianday(m.game_started_at),julianday(m.played_at)-120.0/86400)-5.0/86400
+            AND julianday(p.played_at)<=julianday(m.played_at)+30.0/86400
+            AND julianday(p.played_at)>=COALESCE(julianday(m.game_started_at),julianday(m.played_at)-120.0/86400)-30.0/86400
         )
     )
 """

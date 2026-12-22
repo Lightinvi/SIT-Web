@@ -361,6 +361,28 @@ class OsuTests(unittest.TestCase):
                 self.assertEqual(client.get('/api/osu/players/10/sync').json['sync']['status'], 'done')
                 get.assert_not_called()
 
+    def test_profile_match_reconciles_completion_timestamp_skew(self):
+        from app.services.osu_player_scores import import_page
+
+        with tempfile.TemporaryDirectory() as directory:
+            sql = SQLManager(str(Path(directory) / 'test.db'))
+            with sql.transaction(immediate=True) as tx:
+                ensure_schema(tx)
+                tx.execute('''INSERT INTO osu_scores
+                    (room_id,game_id,user_id,username,beatmap_id,title,played_at,score,statistics,
+                     accuracy,max_combo,mode,game_started_at,metadata_checked)
+                    VALUES (1,1,10,'Player',34,'Map 34','2026-12-21T17:47:45Z',1000,
+                            '{}',0.95,50,'osu','2026-12-21T17:45:00Z',1)''')
+                tx.execute("INSERT INTO osu_player_sync VALUES (10,'token','running',0,NULL,NULL)")
+            score = {'id': 123, 'user_id': 10, 'beatmap_id': 34,
+                     'ended_at': '2026-12-21T17:47:51Z', 'legacy_total_score': 1000,
+                     'accuracy': .95, 'max_combo': 50, 'ruleset_id': 0, 'pp': 25}
+            separate = {**score, 'id': 124, 'ended_at': '2026-12-21T17:49:00Z'}
+            import_page(sql, 10, 'token', 'Player', 'osu', [score, separate])
+            with sql.transaction() as tx:
+                rows = tx.query('SELECT play_type,pp FROM osu_recorded_scores ORDER BY played_at')
+                self.assertEqual(rows, [{'play_type': 'multi', 'pp': 25.0}, {'play_type': 'solo', 'pp': 25.0}])
+
     def test_closed_room_combo_backfill_only_updates_recorded_scores(self):
         with tempfile.TemporaryDirectory() as directory:
             sql = SQLManager(str(Path(directory) / 'old.db'))
