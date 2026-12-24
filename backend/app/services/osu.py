@@ -118,6 +118,9 @@ def ensure_schema(tx):
     if not {'accuracy', 'max_combo'}.issubset(score_columns):
         # Revisit existing matches once to populate newly recorded score attributes.
         tx.execute('UPDATE osu_rooms SET synced_at=NULL')
+    history_columns = {column['name'] for column in tx.query('PRAGMA table_info(osu_player_statistics_history)')}
+    if 'observed_at' not in history_columns:
+        tx.execute('ALTER TABLE osu_player_statistics_history ADD COLUMN observed_at INTEGER')
     view_sql = f"""CREATE VIEW osu_recorded_scores AS
         SELECT 'multi:' || m.room_id || ':' || m.game_id || ':' || m.user_id AS record_id,
             m.room_id,m.game_id,m.user_id,m.username,m.beatmap_id,m.title,m.played_at,m.score,

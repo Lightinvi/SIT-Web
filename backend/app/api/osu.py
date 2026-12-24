@@ -606,18 +606,17 @@ def player(uid):
                                (uid, modes[0])) if len(modes) == 1 else []
             summary.update(profile[0] if profile else {'global_rank': None, 'country_rank': None, 'pp': None})
             previous = tx.query("""SELECT recorded_on,global_rank,country_rank,pp FROM osu_player_statistics_history
-                WHERE user_id=? AND mode=? AND recorded_on BETWEEN date('now','-7 days') AND date('now')
-                ORDER BY recorded_on""",
+                WHERE user_id=? AND mode=? AND recorded_on=date('now','+8 hours','-1 day') AND observed_at IS NOT NULL""",
                 (uid, modes[0])) if len(modes) == 1 else []
             for field in ('global_rank', 'country_rank', 'pp'):
-                baseline = next((row for row in previous if row[field] is not None), {})
+                baseline = previous[0] if previous else {}
                 current, old = summary[field], baseline.get(field)
                 summary[field + '_baseline_date'] = baseline.get('recorded_on')
-                summary[field + '_change_7d'] = (current - old if field == 'pp' else old - current) if current is not None and old is not None else None
-            previous_totals = tx.query(summary_sql + " AND julianday(played_at)<=julianday('now','-7 days')", (uid,))[0]
+                summary[field + '_change_1d'] = (current - old if field == 'pp' else old - current) if current is not None and old is not None else None
+            previous_totals = tx.query(summary_sql + " AND julianday(played_at)<julianday('now','+8 hours','start of day','-8 hours')", (uid,))[0]
             for field in ('plays', 'total_score', 'average_accuracy', 'count_300', 'count_100', 'count_50', 'count_miss'):
                 current, old = summary[field], previous_totals[field]
-                summary[field + '_change_7d'] = current - old if current is not None and old is not None else None
+                summary[field + '_change_1d'] = current - old if current is not None and old is not None else None
     next_offset = offset + limit if limit is not None and len(history) > limit else None
     return jsonify(scores=history[:limit] if limit is not None else history, summary=summary, nextOffset=next_offset)
 

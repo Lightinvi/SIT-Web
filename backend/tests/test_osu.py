@@ -431,7 +431,7 @@ class OsuTests(unittest.TestCase):
                 self.assertEqual(completed['summary']['count_miss'], 6)
                 self.assertEqual(client.get('/api/osu/players/10?status=invalid').status_code, 400)
 
-    def test_player_seven_day_changes_use_cached_baseline_and_completed_scores(self):
+    def test_player_previous_day_changes_use_cached_baseline_and_completed_scores(self):
         with tempfile.TemporaryDirectory() as directory:
             app = create_app({'TESTING': True, 'SECRET_KEY': 'test',
                               'SQL_DATABASE_PATH': str(Path(directory) / 'test.db'), 'LOG_DIRECTORY': directory})
@@ -439,33 +439,33 @@ class OsuTests(unittest.TestCase):
                 ensure_schema(tx)
                 tx.execute("INSERT INTO osu_player_statistics VALUES (10,'osu',100,20,1234.5)")
                 tx.execute("""INSERT INTO osu_player_statistics_history VALUES
-                    (10,'osu',date('now','-7 days'),150,NULL,NULL),
-                    (10,'osu',date('now','-2 days'),130,15,1200),
-                    (10,'osu',date('now'),100,20,1234.5),
-                    (10,'taiko',date('now','-7 days'),50,10,999)""")
+                    (10,'osu',date('now','+8 hours','-2 days'),180,13,1100,1),
+                    (10,'osu',date('now','+8 hours','-1 day'),150,15,1200,1),
+                    (10,'osu',date('now','+8 hours'),100,20,1234.5,1),
+                    (10,'taiko',date('now','+8 hours','-1 day'),50,10,999,NULL)""")
                 for game, played_at, accuracy, passed in (
-                    (1, '-8 days', .8, 1), (2, '-1 days', 1.0, 1), (3, '-1 days', .1, 0),
+                    (1, '-1 second', .8, 1), (2, '+0 seconds', 1.0, 1), (3, '+0 seconds', .1, 0),
                 ):
                     tx.execute("""INSERT INTO osu_scores
                         (room_id,game_id,user_id,username,beatmap_id,title,played_at,score,statistics,accuracy,passed)
-                        VALUES (1,?,10,'Player',34,'Map',datetime('now',?),1000,'{"count_300":20,"count_100":3,"count_50":2,"count_miss":1}',?,?)""",
+                        VALUES (1,?,10,'Player',34,'Map',datetime('now','+8 hours','start of day','-8 hours',?),1000,'{"count_300":20,"count_100":3,"count_50":2,"count_miss":1}',?,?)""",
                         (game, played_at, accuracy, passed))
             client = app.test_client()
             with patch('app.api.osu.current_user', return_value={'id': '1'}):
                 result = client.get('/api/osu/players/10?mode=osu').json['summary']
-                self.assertEqual(result['global_rank_change_7d'], 50)
-                self.assertEqual(result['country_rank_change_7d'], -5)
-                self.assertEqual(result['pp_change_7d'], 34.5)
-                self.assertAlmostEqual(result['average_accuracy_change_7d'], .1)
-                self.assertEqual(result['plays_change_7d'], 1)
-                self.assertEqual(result['total_score_change_7d'], 1000)
-                self.assertEqual(result['count_300_change_7d'], 20)
-                self.assertEqual(result['count_100_change_7d'], 3)
-                self.assertEqual(result['count_50_change_7d'], 2)
-                self.assertEqual(result['count_miss_change_7d'], 1)
+                self.assertEqual(result['global_rank_change_1d'], 50)
+                self.assertEqual(result['country_rank_change_1d'], -5)
+                self.assertEqual(result['pp_change_1d'], 34.5)
+                self.assertAlmostEqual(result['average_accuracy_change_1d'], .1)
+                self.assertEqual(result['plays_change_1d'], 1)
+                self.assertEqual(result['total_score_change_1d'], 1000)
+                self.assertEqual(result['count_300_change_1d'], 20)
+                self.assertEqual(result['count_100_change_1d'], 3)
+                self.assertEqual(result['count_50_change_1d'], 2)
+                self.assertEqual(result['count_miss_change_1d'], 1)
                 missing = client.get('/api/osu/players/10?mode=mania').json['summary']
-                self.assertIsNone(missing['global_rank_change_7d'])
-                self.assertIsNone(missing['pp_change_7d'])
+                self.assertIsNone(missing['global_rank_change_1d'])
+                self.assertIsNone(missing['pp_change_1d'])
 
     def test_closed_room_combo_backfill_only_updates_recorded_scores(self):
         with tempfile.TemporaryDirectory() as directory:
