@@ -105,12 +105,13 @@
 .osu-ranking-panel { padding: 16px; border: 1px solid #d7dfdf; border-radius: 8px; background: white; min-width: 0; }
 .osu-ranking-full-width { grid-column: 1 / -1; }
 .osu-ranking-panel h3 { margin: 0 0 12px; font-size: 17px; }
-.osu-ranking-table { max-height: 264px; overflow: auto; scrollbar-gutter: stable; margin: 0; }
+.osu-ranking-table { height: 264px; overflow: auto; scrollbar-gutter: stable; margin: 0; }
 .osu-ranking-table th, .osu-ranking-table td { height: 44px; line-height: 20px; padding: 8px 12px; }
 .osu-ranking-table th { position: sticky; top: 0; z-index: 1; }
 .osu-ranking-table td:first-child { color: #64777c; font-weight: 600; }
 .osu-ranking-table td:nth-child(3) strong { color: #9e3367; }
 .osu-ranking-map-controls { display: flex; gap: 12px; align-items: flex-end; margin: 12px 0; max-width: 920px; }
+.osu-ranking-map-link { min-height: 1.5em; }
 .osu-ranking-map-picker { flex: 1; min-width: 0; }
 .osu-ranking-sort-picker { flex: 0 0 150px; min-width: 0; }
 .osu-ranking-map-controls label { min-width: 0; }
@@ -137,6 +138,7 @@
 
 .osu-history-filters { display: flex; flex-wrap: nowrap; justify-content: flex-end; margin-left: auto; width: min(100%, 450px); }
 .osu-player-picker { display: flex; align-items: stretch; gap: 10px; margin-top: 6px; }
+.osu-player-picker-avatar { align-self: center; width: 40px; height: 40px; }
 .osu-player-picker .osu-member-select { flex: 1; min-width: 0; margin-top: 0; }
 .osu-player-picker .osu-member__control { height: 100%; }
 .osu-player-picker button { flex-shrink: 0; white-space: nowrap; }
@@ -148,3 +150,25 @@
 .osu-stat-change { font-size: 13px; font-weight: 600; color: #64777c; white-space: nowrap; }
 .osu-stat-change.positive { color: #176a61; }
 .osu-stat-change.negative { color: #b33f45; }
+
+.osu-player-ranking-tooltip {
+  position: fixed;
+  z-index: 1000;
+  box-sizing: border-box;
+  width: min(280px, calc(100vw - 24px));
+  padding: 14px 16px;
+  border: 1px solid #d7dfdf;
+  border-top: 3px solid #a33e71;
+  border-radius: 8px;
+  background: #fff;
+  color: #263a42;
+  box-shadow: 0 6px 20px rgb(38 58 66 / 18%);
+  pointer-events: none;
+}
+.osu-player-ranking-identity { display: flex; align-items: center; gap: 10px; }
+.osu-player-ranking-avatar { width: 40px; height: 40px; flex: 0 0 40px; }
+.osu-player-ranking-tooltip strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.osu-player-ranking-tooltip dl { display: grid; gap: 5px; margin: 9px 0 0; }
+.osu-player-ranking-tooltip dl > div { display: flex; justify-content: space-between; gap: 12px; }
+.osu-player-ranking-tooltip dt { color: #64777c; }
+.osu-player-ranking-tooltip dd { margin: 0; color: #9e3367; font-weight: 650; }

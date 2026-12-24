@@ -72,6 +72,10 @@ class OsuTests(unittest.TestCase):
                 self.assertEqual(detail['players'], [{'id': 9, 'username': 'Player Name', 'mods': ['DT', 'HD', 'HR']}])
                 self.assertEqual(detail['beatmap_id'], 34)
                 self.assertEqual(detail['refresh_pending'], 0)
+                with sql.transaction(immediate=True) as tx:
+                    tx.execute("INSERT INTO osu_player_statistics VALUES (9,'osu',100,20,1234.5)")
+                stats = client.get('/api/osu/rooms/123').json['player_statistics']
+                self.assertEqual(stats, {'9': {'global_rank': 100, 'country_rank': 20, 'pp': 1234.5}})
                 with patch.object(monitor.api, 'get', return_value={
                     'id': 34, 'version': 'Hard', 'difficulty_rating': 4.2, 'bpm': 180, 'total_length': 185,
                     'cs': 4, 'ar': 9, 'accuracy': 8, 'drain': 5,

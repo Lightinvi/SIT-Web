@@ -287,7 +287,15 @@ def room_detail(rid):
         best = tx.query('SELECT user_id, MAX(score) AS score FROM osu_scores WHERE beatmap_id=? GROUP BY user_id', (room['beatmap_id'],))
         maps = tx.query('SELECT metadata FROM osu_beatmaps WHERE id=?', (room['beatmap_id'],))
         beatmap = json.loads(maps[0]['metadata']) if maps else None
-    return jsonify(room=room, scores=history, best=best, beatmap=beatmap)
+        mode = (beatmap or {}).get('mode') or 'osu'
+        player_ids = [player['id'] for player in room['players']]
+        player_statistics = {}
+        if player_ids:
+            placeholders = ','.join('?' for _ in player_ids)
+            stats = tx.query(f"""SELECT user_id,global_rank,country_rank,pp FROM osu_player_statistics
+                WHERE mode=? AND user_id IN ({placeholders})""", (mode, *player_ids))
+            player_statistics = {row.pop('user_id'): row for row in stats}
+    return jsonify(room=room, scores=history, best=best, beatmap=beatmap, player_statistics=player_statistics)
 
 
 @osu_bp.post('/rooms/<int:rid>/playlist')
@@ -538,7 +546,7 @@ def map_rankings(bid):
         ensure_schema(tx)
         rows = tx.query("""
             WITH ranked AS (
-                SELECT user_id,username,score,accuracy,played_at,room_id,game_id,mods,pp,max_combo,statistics,
+                SELECT user_id,username,score,accuracy,played_at,room_id,game_id,mods,pp,max_combo,statistics,mode,
                     ROW_NUMBER() OVER (
                         PARTITION BY user_id ORDER BY score DESC,accuracy DESC,played_at DESC,game_id DESC,room_id DESC
                     ) AS score_position,
@@ -547,7 +555,8 @@ def map_rankings(bid):
                     ) AS accuracy_position
                 FROM osu_recorded_scores WHERE beatmap_id=?
             )
-            SELECT * FROM ranked
+            SELECT r.*,p.global_rank,p.country_rank,p.pp AS player_pp
+            FROM ranked r LEFT JOIN osu_player_statistics p ON p.user_id=r.user_id AND p.mode=COALESCE(r.mode,'osu')
             WHERE score_position=1 OR (accuracy_position=1 AND accuracy IS NOT NULL)
         """, (bid,))
     score_ranking = []
@@ -555,6 +564,9 @@ def map_rankings(bid):
     for row in rows:
         row['mods'] = json.loads(row['mods']) if row['mods'] is not None else None
         row['statistics'] = json.loads(row['statistics'])
+        row['player_ranking'] = {
+            'global_rank': row.pop('global_rank'), 'country_rank': row.pop('country_rank'), 'pp': row.pop('player_pp'),
+        }
         score_position = row.pop('score_position')
         accuracy_position = row.pop('accuracy_position')
         if score_position == 1:

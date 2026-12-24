@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
+import { createPortal } from 'react-dom'
 import Select from 'react-select'
 import { Link, NavLink, Navigate, Route, Routes, useNavigate, useParams } from 'react-router-dom'
 import { ArrowLeft, ListMusic, Users, Trophy, History, RefreshCw, ChevronDown, Link2, ArrowUpDown, ChevronUp } from 'lucide-react'
+import Avatar from '../components/Avatar'
 import type { OsuAccountLink } from '../api/osuAccounts'
 import { useLazyList, useLoadSentinel } from '../hooks/useLazyList'
 import './Osu.css'
@@ -27,7 +29,8 @@ type Beatmap = {
   cover: string | null; mode: string | null; stars: number | null; bpm: number | null
   cs: number | null; ar: number | null; od: number | null; hp: number | null; total_length?: number | null
 }
-type RoomData = { room: Room; scores: Score[]; beatmap: Beatmap | null }
+type PlayerRanking = { global_rank: number | null; country_rank: number | null; pp: number | null }
+type RoomData = { room: Room; scores: Score[]; beatmap: Beatmap | null; player_statistics: Record<number, PlayerRanking> }
 type IrcAssociation = { username: string; status: 'pending' | 'verified' | 'connected' | 'offline' | 'invalid' | 'key_error'; verified_at: number | null; verified: boolean }
 type Overview = { rooms: Room[]; playlists: Playlist[]; players: { user_id: number; username: string; plays: number }[]; account: OsuAccountLink | null; irc: IrcAssociation | null; csrfToken: string; ircConfigured: boolean; apiConfigured: boolean }
 
@@ -83,20 +86,21 @@ function ScoreTable({ scores, grouped = false, hasMore = false, onLoadMore }: {
   const visible = useLazyList(grouped ? scores : [], String(scores[0]?.game_id ?? ''))
   const loadMore = useCallback(() => onLoadMore?.(), [onLoadMore])
   const marker = useLoadSentinel(!grouped && hasMore, loadMore)
-  const columns = grouped ? 8 : 12
+  const columns = grouped ? 10 : 12
   return <div className={`osu-table${grouped ? '' : ' osu-history-table'}`}
     tabIndex={!grouped ? 0 : undefined} aria-label={!grouped ? '玩家歷史成績' : undefined}>
     <table><thead><tr>
-      {grouped ? <th>玩家</th> : <><th>遊玩</th><th>歌曲</th><th>Mods</th><th>PP</th></>}
+      {grouped ? <th>玩家名稱</th> : <><th>遊玩</th><th>歌曲</th></>}
+      <th>Mods</th><th>PP</th>
       <th>分數</th><th>準確率</th><th>最大連擊</th><th>300</th><th>100</th><th>50</th><th>Miss</th>{!grouped && <th>時間</th>}
     </tr></thead><tbody>
       {(grouped ? visible.items : scores).map(score => <tr key={score.record_id}>
         {grouped ? <td>{score.username}</td> : <>
           <td>{score.play_type === 'multi' ? 'Multi' : 'Solo'}</td>
           <td><a className="osu-history-song" title={score.title} href={`https://osu.ppy.sh/beatmaps/${score.beatmap_id}`} target="_blank" rel="noreferrer">{score.title}</a></td>
-          <td>{scoreModsText(score.mods)}</td>
-          <td>{mapNumber(score.pp)}</td>
         </>}
+        <td>{scoreModsText(score.mods)}</td>
+        <td>{mapNumber(score.pp)}</td>
         <td>{number(score.score)}</td><td>{accuracyText(score.accuracy)}</td><td>{score.max_combo == null ? '—' : number(score.max_combo)}</td>
         {hitColumns.map(([legacy, modern]) => <td key={legacy}>{score.statistics[legacy] ?? score.statistics[modern] ?? 0}</td>)}
         {!grouped && <td>{new Date(score.played_at).toLocaleString('zh-TW')}</td>}
@@ -208,11 +212,56 @@ function RoomDetail({ data, mutate, busy, revision, remaining, operationError, c
     <div className="osu-table"><table><thead><tr><th>玩家</th><th>Mods</th><th>累積分數</th><th>平均準確度</th></tr></thead><tbody>
       {visiblePlayers.items.map(player => {
         const own = scores.filter(score => score.user_id === player.id)
-        return <tr key={player.id}><td><Link to={`/osu/records/${player.id}`}>{player.username}</Link></td><td>{player.mods?.length ? <div className="osu-mods">{player.mods.filter(mod => !['NM', 'CL'].includes(mod.toUpperCase())).map(mod => <span key={mod}>{mod}</span>)}</div> : null}</td><td>{cumulativeScore(total(own))}</td><td>{accuracyText(averageAccuracy(own))}</td></tr>
+        return <tr key={player.id}><td><RankedPlayerLink player={player} ranking={detail.player_statistics?.[player.id]} /></td><td>{player.mods?.length ? <div className="osu-mods">{player.mods.filter(mod => !['NM', 'CL'].includes(mod.toUpperCase())).map(mod => <span key={mod}>{mod}</span>)}</div> : null}</td><td>{cumulativeScore(total(own))}</td><td>{accuracyText(averageAccuracy(own))}</td></tr>
       })}
       {visiblePlayers.more && <tr className="osu-lazy-marker" ref={visiblePlayers.marker} aria-hidden="true"><td colSpan={4} /></tr>}
     </tbody></table>{!room.players.length && <p>目前沒有玩家資料</p>}</div>
     <h3>房間遊玩紀錄</h3><RoomHistory scores={scores} />
+  </>
+}
+
+function RankedPlayerLink({ player, ranking }: { player: Pick<Player, 'id' | 'username'>; ranking?: PlayerRanking }) {
+  const tooltipId = useId()
+  const [position, setPosition] = useState<{ left: number; top?: number; bottom?: number } | null>(null)
+
+  function show(link: HTMLAnchorElement) {
+    const bounds = link.getBoundingClientRect()
+    const width = Math.min(280, window.innerWidth - 24)
+    const left = Math.max(12, Math.min(bounds.left, window.innerWidth - width - 12))
+    setPosition(window.innerHeight - bounds.bottom >= 190
+      ? { left, top: bounds.bottom + 8 }
+      : { left, bottom: window.innerHeight - bounds.top + 8 })
+  }
+
+  useEffect(() => {
+    if (!position) return
+    const close = () => setPosition(null)
+    window.addEventListener('scroll', close, true)
+    window.addEventListener('resize', close)
+    return () => {
+      window.removeEventListener('scroll', close, true)
+      window.removeEventListener('resize', close)
+    }
+  }, [position])
+
+  return <>
+    <Link to={`/osu/records/${player.id}`} aria-describedby={position ? tooltipId : undefined}
+      onMouseEnter={event => show(event.currentTarget)} onMouseLeave={() => setPosition(null)}
+      onFocus={event => show(event.currentTarget)} onBlur={() => setPosition(null)}
+      onKeyDown={event => { if (event.key === 'Escape') setPosition(null) }}>
+      {player.username}
+    </Link>
+    {position && createPortal(<div className="osu-player-ranking-tooltip" id={tooltipId} role="tooltip" style={position}>
+      <div className="osu-player-ranking-identity">
+        <Avatar src={`https://a.ppy.sh/${player.id}`} name={player.username} className="osu-player-ranking-avatar" />
+        <strong>{player.username}</strong>
+      </div>
+      <dl>
+        <div><dt>全球排名</dt><dd>{ranking?.global_rank == null ? '—' : '#' + number(ranking.global_rank)}</dd></div>
+        <div><dt>國內排名</dt><dd>{ranking?.country_rank == null ? '—' : '#' + number(ranking.country_rank)}</dd></div>
+        <div><dt>PP</dt><dd>{mapNumber(ranking?.pp)}</dd></div>
+      </dl>
+    </div>, document.body)}
   </>
 }
 
@@ -545,42 +594,42 @@ type RankedPlayer = {
   pp: number | null; global_rank: number | null; country_rank: number | null
 }
 type RankedMap = { beatmap_id: number; title: string; stars: number | null }
-type RankedPlay = Pick<Score, 'user_id' | 'username' | 'score' | 'accuracy' | 'mods' | 'pp' | 'max_combo' | 'statistics'>
+type RankedPlay = Pick<Score, 'user_id' | 'username' | 'score' | 'accuracy' | 'mods' | 'pp' | 'max_combo' | 'statistics'> & { player_ranking: PlayerRanking }
 type RankingData = { players: RankedPlayer[]; maps: RankedMap[] }
 type MapRankingData = { scores: RankedPlay[]; accuracies: RankedPlay[] }
-type RankingRow = { user_id: number; username: string; value: number; detail: string; extraDetail?: string }
+type RankingRow = { user_id: number; username: string; value: number; detail: string; extraDetail?: string; ranking: PlayerRanking }
 
-function RankingTable({ title, valueLabel, detailLabel, extraDetailLabel, fullWidth = false, rows, format }: {
-  title: string; valueLabel: string; detailLabel: string; extraDetailLabel?: string; fullWidth?: boolean; rows: RankingRow[]; format: (value: number) => string
+function RankingTable({ title, valueLabel, detailLabel, extraDetailLabel, fullWidth = false, loading = false, rows, format }: {
+  title: string; valueLabel: string; detailLabel: string; extraDetailLabel?: string; fullWidth?: boolean; loading?: boolean; rows: RankingRow[]; format: (value: number) => string
 }) {
   const visible = useLazyList(rows, title, 10)
   let rank = 0
   return <section className={`osu-ranking-panel${fullWidth ? " osu-ranking-full-width" : ""}`}>
     <h3>{title}</h3>
-    <div className="osu-table osu-ranking-table" tabIndex={rows.length > 5 ? 0 : undefined} aria-label={title}><table><thead><tr><th>排名</th><th>玩家</th><th>{valueLabel}</th><th>{detailLabel}</th>{extraDetailLabel && <th>{extraDetailLabel}</th>}</tr></thead><tbody>
+    <div className="osu-table osu-ranking-table" tabIndex={rows.length > 5 ? 0 : undefined} aria-label={title} aria-busy={loading}><table><thead><tr><th>排名</th><th>玩家</th><th>{valueLabel}</th><th>{detailLabel}</th>{extraDetailLabel && <th>{extraDetailLabel}</th>}</tr></thead><tbody>
       {visible.items.map((row, index) => {
         if (index === 0 || row.value !== rows[index - 1].value) rank = index + 1
-        return <tr key={row.user_id}><td>{rank}</td><td><Link to={`/osu/records/${row.user_id}`}>{row.username}</Link></td><td><strong>{format(row.value)}</strong></td><td>{row.detail}</td>{extraDetailLabel && <td>{row.extraDetail ?? "—"}</td>}</tr>
+        return <tr key={row.user_id}><td>{rank}</td><td><RankedPlayerLink player={{ id: row.user_id, username: row.username }} ranking={row.ranking} /></td><td><strong>{format(row.value)}</strong></td><td>{row.detail}</td>{extraDetailLabel && <td>{row.extraDetail ?? "—"}</td>}</tr>
       })}
       {visible.more && <tr className="osu-lazy-marker" ref={visible.marker} aria-hidden="true"><td colSpan={extraDetailLabel ? 5 : 4} /></tr>}
-    </tbody></table>{!rows.length && <p>暫無排行紀錄</p>}</div>
+    </tbody></table>{!rows.length && <p>{loading ? '載入排行榜中…' : '暫無排行紀錄'}</p>}</div>
   </section>
 }
 
-function BeatmapRankingTable({ title, rows, sortBy }: {
-  title: string; rows: RankedPlay[]; sortBy: 'score' | 'accuracy'
+function BeatmapRankingTable({ title, rows, sortBy, loading }: {
+  title: string; rows: RankedPlay[]; sortBy: 'score' | 'accuracy'; loading: boolean
 }) {
   const visible = useLazyList(rows, title, 10)
   let rank = 0
   return <section className="osu-ranking-panel osu-ranking-full-width">
     <h3>{title}</h3>
-    <div className="osu-table osu-ranking-table" tabIndex={rows.length > 5 ? 0 : undefined} aria-label={title}>
+    <div className="osu-table osu-ranking-table" tabIndex={rows.length > 5 ? 0 : undefined} aria-label={title} aria-busy={loading}>
       <table><thead><tr><th>排名</th><th>玩家</th><th>Mods</th><th>PP</th><th>分數</th><th>準確度</th>
         <th>最大連擊</th><th>300</th><th>100</th><th>50</th><th>Miss</th></tr></thead><tbody>
         {visible.items.map((row, index) => {
           if (index === 0 || row[sortBy] !== rows[index - 1][sortBy]) rank = index + 1
           return <tr key={row.user_id}>
-            <td>{rank}</td><td><Link to={`/osu/records/${row.user_id}`}>{row.username}</Link></td>
+            <td>{rank}</td><td><RankedPlayerLink player={{ id: row.user_id, username: row.username }} ranking={row.player_ranking} /></td>
             <td>{scoreModsText(row.mods)}</td><td>{mapNumber(row.pp)}</td>
             <td className={sortBy === 'score' ? 'osu-ranking-best' : undefined}>{number(row.score)}</td>
             <td className={sortBy === 'accuracy' ? 'osu-ranking-best' : undefined}>{accuracyText(row.accuracy)}</td>
@@ -589,7 +638,7 @@ function BeatmapRankingTable({ title, rows, sortBy }: {
           </tr>
         })}
         {visible.more && <tr className="osu-lazy-marker" ref={visible.marker} aria-hidden="true"><td colSpan={11} /></tr>}
-      </tbody></table>{!rows.length && <p>暫無排行紀錄</p>}
+      </tbody></table>{!rows.length && <p>{loading ? '載入排行榜中…' : '暫無排行紀錄'}</p>}
     </div>
   </section>
 }
@@ -632,14 +681,17 @@ function Rankings({ revision, remaining, busy, refresh }: {
     const searchable = `${map.title} ${map.beatmap_id}`.toLocaleLowerCase()
     return mapQuery.trim().toLocaleLowerCase().split(/\s+/).every(keyword => searchable.includes(keyword))
   })
-  const selectedMap = maps.find(map => map.beatmap_id === mapId)
-  const mapResult = mapData?.id === mapId ? mapData.result : null
-  const totalRows = players.filter(player => player.plays > 0).map(player => ({ user_id: player.user_id, username: player.username, value: player.total_score, detail: number(player.plays) }))
+  const displayedMap = maps.find(map => map.beatmap_id === mapData?.id)
+  const selectedMap = displayedMap ?? maps.find(map => map.beatmap_id === mapId)
+  const mapResult = displayedMap ? mapData?.result : null
+  const rankingsLoading = !data && !error
+  const mapLoading = rankingsLoading || (mapId != null && !mapResult && !mapError)
+  const totalRows = players.filter(player => player.plays > 0).map(player => ({ user_id: player.user_id, username: player.username, ranking: player, value: player.total_score, detail: number(player.plays) }))
   const averageRows = players.filter(player => player.average_accuracy != null).map(player => ({
-    user_id: player.user_id, username: player.username, value: player.average_accuracy!, detail: number(player.accuracy_plays),
+    user_id: player.user_id, username: player.username, ranking: player, value: player.average_accuracy!, detail: number(player.accuracy_plays),
   })).sort((a, b) => b.value - a.value || a.user_id - b.user_id)
   const ppRows = players.filter(player => player.pp != null).map(player => ({
-    user_id: player.user_id, username: player.username, value: player.pp!,
+    user_id: player.user_id, username: player.username, ranking: player, value: player.pp!,
     detail: player.global_rank == null ? '—' : '#' + number(player.global_rank),
     extraDetail: player.country_rank == null ? '—' : '#' + number(player.country_rank),
   })).sort((a, b) => b.value - a.value || a.user_id - b.user_id)
@@ -647,13 +699,11 @@ function Rankings({ revision, remaining, busy, refresh }: {
   return <>
     <div className="osu-heading"><h2>排行榜</h2><button disabled={busy} onClick={() => void refresh()}><RefreshCw size={16} />刷新({remaining})</button></div>
     {error && <p className="osu-error" role="alert">{error}</p>}
-    {!data && !error && <p>載入排行榜中…</p>}
-    {data && <>
       <h3>玩家排行</h3>
       <div className="osu-ranking-grid">
-        <RankingTable title="總分數排行" valueLabel="累積分數" detailLabel="紀錄場次" rows={totalRows} format={cumulativeScore} />
-        <RankingTable title="平均準確度排行" valueLabel="平均準確度" detailLabel="紀錄場次" rows={averageRows} format={accuracyText} />
-        <RankingTable title="PP 排行（osu!）" valueLabel="PP" detailLabel="全球排名" extraDetailLabel="國內排名" fullWidth rows={ppRows} format={value => number(Number(value.toFixed(2)))} />
+        <RankingTable title="總分數排行" valueLabel="累積分數" detailLabel="紀錄場次" loading={rankingsLoading} rows={totalRows} format={cumulativeScore} />
+        <RankingTable title="平均準確度排行" valueLabel="平均準確度" detailLabel="紀錄場次" loading={rankingsLoading} rows={averageRows} format={accuracyText} />
+        <RankingTable title="PP 排行（osu!）" valueLabel="PP" detailLabel="全球排名" extraDetailLabel="國內排名" fullWidth loading={rankingsLoading} rows={ppRows} format={value => number(Number(value.toFixed(2)))} />
       </div>
       <h3>圖譜排行</h3>
       <div className="osu-ranking-map-controls">
@@ -676,16 +726,14 @@ function Rankings({ revision, remaining, busy, refresh }: {
           onChange={option => setMapSortBy(option?.value ?? 'score')} isSearchable={false} />
       </div>
       </div>
-      {selectedMap && <p><a href={`https://osu.ppy.sh/beatmaps/${selectedMap.beatmap_id}`} target="_blank" rel="noreferrer">查看圖譜</a></p>}
+      <p className="osu-ranking-map-link">{displayedMap && <a href={`https://osu.ppy.sh/beatmaps/${displayedMap.beatmap_id}`} target="_blank" rel="noreferrer">查看圖譜</a>}</p>
       {mapError && <p className="osu-error" role="alert">{mapError}</p>}
-      {selectedMap && !mapResult && !mapError && <p>載入圖譜排行中…</p>}
-      {mapResult && <div className="osu-ranking-grid" key={mapId}>
-        <BeatmapRankingTable key={mapSortBy}
+      <div className="osu-ranking-grid">
+        <BeatmapRankingTable key={`${displayedMap?.beatmap_id ?? ''}:${mapSortBy}`}
           title={mapSortBy === 'score' ? '最高分數排行' : '最高準確度排行'}
-          rows={mapSortBy === 'score' ? mapResult.scores : mapResult.accuracies} sortBy={mapSortBy} />
-      </div>}
-      {!maps.length && <p>暫無圖譜遊玩紀錄</p>}
-    </>}
+          rows={(mapSortBy === 'score' ? mapResult?.scores : mapResult?.accuracies) ?? []}
+          sortBy={mapSortBy} loading={mapLoading} />
+      </div>
   </>
 }
 
@@ -707,14 +755,17 @@ function Records({ data }: { data: Overview }) {
   const navigate = useNavigate()
   const linkedId = data.account?.osu_user_id
   const selectedId = id || (linkedId == null ? '' : String(linkedId))
+  const [displayedPlayerId, setDisplayedPlayerId] = useState(selectedId)
+  const displayedId = selectedId ? displayedPlayerId || selectedId : ''
   const players = linkedId != null && !data.players.some(player => player.user_id === linkedId)
     ? [{ user_id: linkedId, username: data.account!.osu_username, plays: 0 }, ...data.players] : data.players
   const playerInputId = useId()
   const playerOptions = players.map(player => ({ value: String(player.user_id), label: player.username }))
-  if (selectedId && !playerOptions.some(option => option.value === selectedId)) {
-    playerOptions.push({ value: selectedId, label: '#' + selectedId })
+  if (displayedId && !playerOptions.some(option => option.value === displayedId)) {
+    playerOptions.push({ value: displayedId, label: '#' + displayedId })
   }
   if (linkedId == null) playerOptions.unshift({ value: '', label: '請選擇' })
+  const selectedPlayer = playerOptions.find(option => option.value === displayedId) ?? null
   const [selectedMode, setSelectedMode] = useState<string | null>('osu')
   const [selectedStatus, setSelectedStatus] = useState<'completed' | 'incomplete' | ''>('completed')
   const [syncRevision, setSyncRevision] = useState(0)
@@ -742,10 +793,7 @@ function Records({ data }: { data: Overview }) {
     const targetCount = sameHistory ? Math.max(20, loadedCount.current) : 20
     loadingRef.current = true
     setLoadingMore(true); setPageError(false)
-    if (!sameHistory) {
-      loadedCount.current = 0
-      setScores([]); setSummary(null); setNextOffset(null)
-    }
+    if (!sameHistory) loadedCount.current = 0
     async function refreshHistory() {
       try {
         const rows: Score[] = []
@@ -762,8 +810,14 @@ function Records({ data }: { data: Overview }) {
         }
         loadedCount.current = rows.length
         setScores(rows); setSummary(firstSummary); setNextOffset(offset)
+        setDisplayedPlayerId(selectedId)
       } catch (cause) {
-        if (active) setError(String(cause))
+        if (!active) return
+        if (!sameHistory) {
+          setScores([]); setSummary(null); setNextOffset(null)
+          setDisplayedPlayerId(selectedId)
+        }
+        setError(String(cause))
       } finally {
         if (active && generation.current === version) {
           loadingRef.current = false
@@ -772,7 +826,11 @@ function Records({ data }: { data: Overview }) {
       }
     }
     if (selectedId) void refreshHistory()
-    else { loadingRef.current = false; setLoadingMore(false) }
+    else {
+      setDisplayedPlayerId('')
+      setScores([]); setSummary(null); setNextOffset(null)
+      loadingRef.current = false; setLoadingMore(false)
+    }
     return () => { active = false; generation.current++ }
   }, [selectedId, modeQuery, syncRevision])
 
@@ -847,10 +905,12 @@ function Records({ data }: { data: Overview }) {
   return <><h2>玩家紀錄</h2>
     <label htmlFor={playerInputId}>選擇玩家</label>
     <div className="osu-player-picker">
-    <Select inputId={playerInputId} instanceId={playerInputId} className="osu-member-select" classNamePrefix="osu-member"
-      options={playerOptions} value={playerOptions.find(option => option.value === selectedId) ?? null}
+      {displayedId && <Avatar src={`https://a.ppy.sh/${displayedId}`}
+        name={selectedPlayer?.label ?? '#' + displayedId} className="osu-player-picker-avatar" />}
+      <Select inputId={playerInputId} instanceId={playerInputId} className="osu-member-select" classNamePrefix="osu-member"
+      options={playerOptions} value={selectedPlayer}
       placeholder="請選擇玩家" onChange={option => navigate('/osu/records/' + (option?.value ?? ''))} />
-      <button disabled={!selectedId || syncing} onClick={() => setRefreshRequest(request => request + 1)}><RefreshCw size={16} />刷新</button>
+      <button disabled={!selectedId || displayedId !== selectedId || syncing} onClick={() => setRefreshRequest(request => request + 1)}><RefreshCw size={16} />刷新</button>
     </div>
 
     {error && <p role="alert">{error}</p>}
@@ -1041,8 +1101,7 @@ export default function Osu() {
       <Route path="playlists" element={<PlaylistList data={data} mutate={mutate} busy={busy} remaining={remaining} error={error} clearError={() => setError('')} />} />
       <Route path="playlists/:id" element={<PlaylistDetail data={data} mutate={mutate} busy={busy} remaining={remaining} error={error} clearError={() => setError('')} />} />
       <Route path="ranking" element={<Rankings revision={revision} remaining={remaining} busy={busy} refresh={() => mutate('')} />} />
-      <Route path="records" element={<Records data={data} />} />
-      <Route path="records/:id" element={<Records data={data} />} />
+      <Route path="records/:id?" element={<Records data={data} />} />
       <Route path="account" element={<AccountLink data={data} busy={busy} mutate={mutate} error={error} />} />
     </Routes>}
   </section>
