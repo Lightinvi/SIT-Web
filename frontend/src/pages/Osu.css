@@ -96,6 +96,7 @@
 .osu-room-playlist { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .osu-room-playlist a, .osu-room-playlist-link { color: #176a61; font-weight: 600; }
 .osu-room-playlist-link { padding: 10px 0; }
+.osu-room-playlist-picker { flex: 1; min-width: min(100%, 160px); }
 
 .osu-playlist-card { text-decoration: none; }
 .osu-playlist-card-title { flex: 1; min-width: 180px; display: flex; flex-direction: column; gap: 12px; overflow-wrap: anywhere; }
@@ -172,3 +173,30 @@
 .osu-player-ranking-tooltip dl > div { display: flex; justify-content: space-between; gap: 12px; }
 .osu-player-ranking-tooltip dt { color: #64777c; }
 .osu-player-ranking-tooltip dd { margin: 0; color: #9e3367; font-weight: 650; }
+
+.osu-random-filters { margin-bottom: 20px; }
+.osu-random-controls { display: flex; align-items: flex-end; gap: 12px; }
+.osu-random-controls button { flex-shrink: 0; white-space: nowrap; }
+.osu-filter-tags { display: flex; flex-wrap: wrap; gap: 8px; }
+.osu-filter-tags:not(:empty) { margin-top: 12px; }
+.osu-filter-tag { display: inline-flex; border-radius: 20px; background: #f9e7f0; }
+.osu-page .osu-filter-tag button { background: transparent; color: #9e3367; padding: 7px 10px; font-size: 14px; }
+.osu-page .osu-filter-tag button:first-child { padding-left: 14px; }
+.osu-page .osu-filter-tag button:last-child { padding-left: 0; }
+.osu-filter-tag span { color: #9e3367; padding: 7px 14px; font-size: 14px; }
+.osu-filter-tag:has(button):hover { background: #f4d6e5; }
+.osu-random-mode { flex: 1; min-width: 0; }
+.osu-random-mode .osu-member__control { min-height: 42px; }
+.osu-random-range {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  color: #64777c;
+}
+.osu-random-range legend { padding: 0 0 6px; font-size: 14px; color: #263a42; }
+.osu-random-range input { box-sizing: border-box; min-width: 0; }

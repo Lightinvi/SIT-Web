@@ -9,6 +9,7 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 from app.services.osu_irc import credential_current, decrypt_password, set_connection_status
@@ -96,7 +97,8 @@ def ensure_schema(tx):
         if column not in playlist_columns:
             tx.execute(f'ALTER TABLE osu_playlists ADD COLUMN {column} {kind}')
     room_columns = {column['name'] for column in tx.query('PRAGMA table_info(osu_rooms)')}
-    for column, kind in (('owner_id', 'TEXT'), ('monitor_osu_user_id', 'INTEGER')):
+    for column, kind in (('owner_id', 'TEXT'), ('monitor_osu_user_id', 'INTEGER'), ('random_target', 'INTEGER'),
+                         ('random_conditions', "TEXT NOT NULL DEFAULT '{}'")):
         if column not in room_columns:
             tx.execute(f'ALTER TABLE osu_rooms ADD COLUMN {column} {kind}')
     if 'owner_id' not in room_columns:
@@ -212,6 +214,38 @@ def beatmap_metadata(beatmap):
 def store_beatmap(tx, beatmap):
     metadata = beatmap_metadata(beatmap)
     tx.execute('INSERT OR REPLACE INTO osu_beatmaps VALUES (?,?)', (metadata['id'], json.dumps(metadata)))
+
+
+def search_random_beatmap(api, ranges, current_id, mode):
+    """Search sets, then enforce the bounds on each individual difficulty."""
+    terms = []
+    for field, (low, high) in ranges.items():
+        if low is not None:
+            terms.append(f'{field}>={low}')
+        if high is not None:
+            terms.append(f'{field}<={high}')
+    params = {'q': ' '.join(terms), 'm': ('osu', 'taiko', 'fruits', 'mania').index(mode),
+              'sort': random.choice(('ranked_desc', 'plays_desc', 'favourites_desc', 'difficulty_desc'))}
+    for _ in range(3):
+        page = api.get('beatmapsets/search?' + urlencode(params))
+        candidates = []
+        for beatmapset in page['beatmapsets']:
+            for beatmap in beatmapset.get('beatmaps') or []:
+                if beatmap.get('mode') != mode or beatmap['id'] == current_id:
+                    continue
+                entry = {**beatmap, 'beatmapset': beatmapset}
+                metadata = beatmap_metadata(entry)
+                if all(metadata[field] is not None
+                       and (low is None or metadata[field] >= low)
+                       and (high is None or metadata[field] <= high)
+                       for field, (low, high) in ranges.items()):
+                    candidates.append(entry)
+        if candidates:
+            return random.choice(candidates)
+        if not page.get('cursor_string'):
+            break
+        params['cursor_string'] = page['cursor_string']
+    return None
 
 
 def parse_mods(value):
@@ -512,16 +546,19 @@ class Monitor:
         with self.sql.transaction(immediate=True) as tx:
             if not self.owns_room(tx, rid):
                 return False
-            pending = tx.query('SELECT playlist_id,beatmap_id FROM osu_rooms WHERE id=? AND active=1 AND random_pending=1', (rid,))
+            pending = tx.query('SELECT playlist_id,beatmap_id,random_target FROM osu_rooms WHERE id=? AND active=1 AND random_pending=1', (rid,))
             if not pending:
                 return False
-            maps = tx.query('SELECT beatmap_id FROM osu_maps WHERE playlist_id=?', (pending[0]['playlist_id'],))
-            if maps:
-                alternatives = [entry for entry in maps if entry['beatmap_id'] != pending[0]['beatmap_id']]
-                chosen = random.choice(alternatives or maps)['beatmap_id']
+            room = pending[0]
+            chosen = room['random_target']
+            if room['playlist_id'] is not None:
+                maps = tx.query('SELECT beatmap_id FROM osu_maps WHERE playlist_id=?', (room['playlist_id'],))
+                alternatives = [entry for entry in maps if entry['beatmap_id'] != room['beatmap_id']]
+                chosen = random.choice(alternatives or maps)['beatmap_id'] if maps else None
+            if chosen:
                 self.send(f'PRIVMSG #mp_{rid} :!mp map {chosen}')
-            tx.execute('UPDATE osu_rooms SET random_pending=0 WHERE id=?', (rid,))
-            return bool(maps)
+            tx.execute('UPDATE osu_rooms SET random_pending=0,random_target=NULL WHERE id=?', (rid,))
+            return bool(chosen)
 
     def run_connected(self):
         self.joined.clear()

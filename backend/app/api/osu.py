@@ -10,7 +10,7 @@ from flask import Blueprint, current_app, g, jsonify, request, session
 from app.api.auth import current_user
 from app.api.admin import authorize_web_admin
 from app.models.member import ensure_member_schema
-from app.services.osu import OsuAPI, beatmap_id, ensure_schema, map_title, store_beatmap
+from app.services.osu import OsuAPI, beatmap_id, ensure_schema, map_title, search_random_beatmap, store_beatmap
 from app.services.osu_accounts import OsuAccountError, account_link, ensure_account_schema, set_account
 from app.services.osu_irc import irc_status, remove_irc, save_irc
 from app.services.osu_player_scores import start_player_sync, sync_status
@@ -160,6 +160,7 @@ def overview():
             WHERE r.active=1 ORDER BY r.id''')
         for room in rooms:
             room['players'] = json.loads(room['players'])
+            room['random_conditions'] = json.loads(room['random_conditions'])
             room['can_manage'] = room['owner_id'] == str(g.osu_user['id'])
         linked_account = account_link(tx, str(g.osu_user['id']))
         linked_irc = irc_status(tx, str(g.osu_user['id']))
@@ -263,7 +264,7 @@ def add_room():
         result = tx.execute("""INSERT INTO osu_rooms (id,name,playlist_id,owner_id,monitor_osu_user_id) VALUES (?,?,?,?,?)
             ON CONFLICT(id) DO UPDATE SET name=excluded.name, playlist_id=excluded.playlist_id,
             owner_id=excluded.owner_id,monitor_osu_user_id=excluded.monitor_osu_user_id,
-            active=1,status='等待連線',players='[]',beatmap_id=NULL,random_pending=0,
+            active=1,status='等待連線',players='[]',beatmap_id=NULL,random_pending=0,random_target=NULL,random_conditions='{}',
             started_at=CURRENT_TIMESTAMP,synced_at=NULL WHERE osu_rooms.active=0""", (rid, name(data), playlist, owner_id, account['osu_user_id']))
     if not result['rowcount']:
         return jsonify(error='此房間已在監聽清單中'), 409
@@ -282,6 +283,7 @@ def room_detail(rid):
             return jsonify(error='房間不存在'), 404
         room = rows[0]
         room['players'] = json.loads(room['players'])
+        room['random_conditions'] = json.loads(room['random_conditions'])
         room['can_manage'] = room['owner_id'] == str(g.osu_user['id']) and bool(room['active'])
         history = scores(tx, 'WHERE room_id=?', (rid,))
         best = tx.query('SELECT user_id, MAX(score) AS score FROM osu_scores WHERE beatmap_id=? GROUP BY user_id', (room['beatmap_id'],))
@@ -311,7 +313,7 @@ def change_playlist(rid):
         owned_room(tx, rid)
         if playlist is not None and not tx.query('SELECT id FROM osu_playlists WHERE id=?', (playlist,)):
             return jsonify(error='歌曲清單不存在'), 404
-        result = tx.execute('UPDATE osu_rooms SET playlist_id=?, random_pending=0 WHERE id=? AND active=1', (playlist, rid))
+        result = tx.execute('UPDATE osu_rooms SET playlist_id=?, random_pending=0,random_target=NULL WHERE id=? AND active=1', (playlist, rid))
         if not result['rowcount']:
             return jsonify(error='監聽房間不存在'), 404
     return jsonify(ok=True)
@@ -335,18 +337,81 @@ def refresh_rooms(rid=None):
     return jsonify(ok=True, queued=len(rooms))
 
 
+def random_ranges(data):
+    ranges = {}
+    for field in ('stars', 'bpm', 'cs', 'ar', 'od', 'hp'):
+        try:
+            low = star_bound(data.get('min_' + field))
+            high = star_bound(data.get('max_' + field))
+        except ValueError:
+            raise ValueError(f'{field.upper()} 範圍須為非負數') from None
+        if low is not None and high is not None and low > high:
+            raise ValueError(f'{field.upper()} 下限不可大於上限')
+        if low is not None or high is not None:
+            ranges[field] = (low, high)
+    return ranges
+
+
+@osu_bp.post('/rooms/<int:rid>/conditions')
+def save_room_conditions(rid):
+    with transaction() as tx:
+        ensure_schema(tx)
+        room = owned_room(tx, rid)
+        if room['playlist_id'] is not None or room['random_pending']:
+            return jsonify(error='請在未指定清單且沒有待處理選歌時修改條件'), 409
+        data = payload()
+        mode = data.get('mode')
+        if mode not in ('osu', 'taiko', 'fruits', 'mania'):
+            raise ValueError('無效的遊玩模式')
+        conditions = {'mode': mode}
+        for field, (low, high) in random_ranges(data).items():
+            conditions['min_' + field] = low
+            conditions['max_' + field] = high
+        tx.execute('UPDATE osu_rooms SET random_conditions=? WHERE id=?', (json.dumps(conditions), rid))
+    return jsonify(ok=True)
+
+
 @osu_bp.post('/rooms/<int:rid>/random')
 def random_map(rid):
     with transaction() as tx:
         ensure_schema(tx)
         room = owned_room(tx, rid)
-        if not room['status'].startswith('監聽中') and not room['status'].startswith('IRC 已連線'):
+        if not room['status'].startswith(('監聽中', 'IRC 已連線')):
             raise ValueError('房間尚未連線')
-        if not tx.query('SELECT beatmap_id FROM osu_maps WHERE playlist_id=?', (room['playlist_id'],)):
-            raise ValueError('歌曲清單沒有歌曲')
         if room['random_pending']:
             return jsonify(error='房間已有選歌請求，請稍後再試'), 409
-        tx.execute('UPDATE osu_rooms SET random_pending=1 WHERE id=?', (rid,))
+        playlist = room['playlist_id']
+        if playlist is not None and not tx.query('SELECT 1 FROM osu_maps WHERE playlist_id=?', (playlist,)):
+            raise ValueError('歌曲清單沒有歌曲')
+        maps = tx.query('SELECT metadata FROM osu_beatmaps WHERE id=?', (room['beatmap_id'],))
+        mode = json.loads(maps[0]['metadata']).get('mode') if maps else None
+
+    target = None
+    if playlist is None:
+        data = json.loads(room['random_conditions']) or payload()
+        ranges = random_ranges(data)
+        mode = data.get('mode', mode or 'osu')
+        if mode not in ('osu', 'taiko', 'fruits', 'mania'):
+            raise ValueError('無效的遊玩模式')
+        api = OsuAPI()
+        if not api.configured:
+            return jsonify(error='隨機選歌需要設定 osu! API 憑證'), 503
+        try:
+            target = search_random_beatmap(api, ranges, room['beatmap_id'], mode)
+        except (OSError, ValueError, KeyError, TypeError):
+            return jsonify(error='無法取得 osu! 圖譜，請稍後再試'), 502
+        if target is None:
+            return jsonify(error='搜尋結果中沒有符合條件的其他圖譜，請調整範圍'), 404
+
+    with transaction() as tx:
+        current = owned_room(tx, rid)
+        if current['random_pending'] or any(current[key] != room[key] for key in
+                                            ('playlist_id', 'started_at', 'monitor_osu_user_id', 'beatmap_id', 'random_conditions')):
+            return jsonify(error='房間狀態已變更，請重新選歌'), 409
+        if target:
+            store_beatmap(tx, target)
+        tx.execute('UPDATE osu_rooms SET random_pending=1,random_target=? WHERE id=?',
+                   (target['id'] if target else None, rid))
         tx.execute('''INSERT INTO osu_room_refresh VALUES (?,?)
             ON CONFLICT(room_id) DO UPDATE SET requested_at=excluded.requested_at''', (rid, time.time()))
     return jsonify(ok=True)

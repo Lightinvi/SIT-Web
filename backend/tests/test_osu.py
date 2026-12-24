@@ -91,6 +91,42 @@ class OsuTests(unittest.TestCase):
                 self.assertEqual(beatmap['od'], 8)
                 self.assertEqual(beatmap['hp'], 5)
                 self.assertEqual(beatmap['cover'], 'https://assets.ppy.sh/cover.jpg')
+                random_path = '/api/osu/rooms/123/random'
+                self.assertEqual(client.post(random_path, json={'min_stars': 5, 'max_stars': 4}, headers=headers).status_code, 400)
+                self.assertEqual(client.post(random_path, json={'mode': 'invalid'}, headers=headers).status_code, 400)
+                chart = {'id': 36, 'mode': 'mania', 'difficulty_rating': 4.5, 'bpm': 180,
+                         'cs': 4, 'ar': 9, 'accuracy': 8, 'drain': 5}
+                filters = {'mode': 'mania', 'min_stars': 4.5, 'max_bpm': 180,
+                           'min_cs': 4, 'max_ar': 9, 'min_od': 8, 'max_hp': 5}
+                conditions_path = '/api/osu/rooms/123/conditions'
+                self.assertEqual(client.post(conditions_path, json=filters, headers=headers).status_code, 200)
+                with patch('app.api.osu.current_user', return_value={'id': '2'}):
+                    self.assertEqual(client.post(conditions_path, json={'mode': 'osu'}, headers=headers).status_code, 403)
+                    shared = client.get('/api/osu/rooms/123').json['room']
+                    self.assertFalse(shared['can_manage'])
+                    self.assertEqual(shared['random_conditions']['min_stars'], 4.5)
+                    self.assertEqual(client.get('/api/osu').json['rooms'][0]['random_conditions'], shared['random_conditions'])
+                with patch.dict('os.environ', {'OSU_CLIENT_ID': 'test', 'OSU_CLIENT_SECRET': 'test'}), \
+                        patch('app.services.osu.OsuAPI.get') as search:
+                    search.return_value = {'beatmapsets': [{'title': 'Song', 'beatmaps': [
+                        {**chart, 'id': 34}, {**chart, 'id': 37, 'mode': 'osu'},
+                        {**chart, 'id': 38, 'cs': 3}, {**chart, 'id': 39, 'ar': 10},
+                        {**chart, 'id': 40, 'accuracy': 7}, {**chart, 'id': 43, 'drain': 6},
+                        {**chart, 'id': 41, 'bpm': 181},
+                        {**chart, 'id': 42, 'difficulty_rating': 4},
+                    ]}]}
+                    self.assertEqual(client.post(random_path, json={}, headers=headers).status_code, 404)
+                    self.assertIn('m=3', search.call_args.args[0])
+                    search.return_value['beatmapsets'][0]['beatmaps'].append(chart)
+                    self.assertEqual(client.post(random_path, json={}, headers=headers).status_code, 200)
+                    with patch.object(monitor, 'send') as send:
+                        self.assertTrue(monitor.choose_random_map(123))
+                        send.assert_called_once_with('PRIVMSG #mp_123 :!mp map 36')
+                    self.assertEqual(client.post(conditions_path, json={'mode': 'osu'}, headers=headers).status_code, 200)
+                    self.assertEqual(client.get('/api/osu/rooms/123').json['room']['random_conditions'], {'mode': 'osu'})
+                    self.assertEqual(client.post(random_path, json={}, headers=headers).status_code, 200)
+                    self.assertEqual(client.post('/api/osu/rooms/123/playlist', json={'playlist_id': playlist}, headers=headers).status_code, 200)
+                    self.assertFalse(monitor.choose_random_map(123))
                 self.assertEqual(client.post(f'/api/osu/playlists/{playlist}/maps', json={'beatmap': 35}, headers=headers).status_code, 201)
                 self.assertEqual(client.post('/api/osu/rooms/123/playlist', json={'playlist_id': playlist}, headers=headers).status_code, 200)
                 self.assertEqual(client.post('/api/osu/rooms/123/random', json={}, headers=headers).status_code, 200)

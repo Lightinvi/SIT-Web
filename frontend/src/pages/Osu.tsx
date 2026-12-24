@@ -3,14 +3,15 @@ import type { FormEvent, ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import Select from 'react-select'
 import { Link, NavLink, Navigate, Route, Routes, useNavigate, useParams } from 'react-router-dom'
-import { ArrowLeft, ListMusic, Users, Trophy, History, RefreshCw, ChevronDown, Link2, ArrowUpDown, ChevronUp } from 'lucide-react'
+import { ArrowLeft, ListMusic, Users, Trophy, History, RefreshCw, ChevronDown, Link2, ArrowUpDown, ChevronUp, Plus, X } from 'lucide-react'
 import Avatar from '../components/Avatar'
 import type { OsuAccountLink } from '../api/osuAccounts'
 import { useLazyList, useLoadSentinel } from '../hooks/useLazyList'
 import './Osu.css'
 
 type Player = { id: number; username: string; mods?: string[] | null }
-type Room = { id: number; name: string; status: string; playlist_id: number | null; players: Player[]; beatmap_id: number | null; synced_at: number | null; random_pending: number; refresh_pending: number; owner_id: string | null; owner_name: string | null; can_manage: boolean }
+type RoomConditions = { mode?: string; [field: string]: string | number | null | undefined }
+type Room = { random_conditions: RoomConditions; id: number; name: string; status: string; playlist_id: number | null; players: Player[]; beatmap_id: number | null; synced_at: number | null; random_pending: number; refresh_pending: number; owner_id: string | null; owner_name: string | null; can_manage: boolean }
 type MapEntry = {
   beatmap_id: number; title: string; stars: number | null; bpm: number | null; cs: number | null
   ar: number | null; od: number | null; hp: number | null; mode: string | null; total_length: number | null; cover: string | null
@@ -166,10 +167,111 @@ function OsuDialog({ title, busy, onClose, children }: { title: string; busy: bo
   </dialog>
 }
 
+const rangeOptions = [
+  { value: 'stars', label: '星數' }, { value: 'bpm', label: 'BPM' },
+  { value: 'cs', label: 'CS' }, { value: 'ar', label: 'AR' },
+  { value: 'od', label: 'OD' }, { value: 'hp', label: 'HP' },
+]
+type RangeFilter = { value: string; label: string; min: string; max: string }
+
+function RandomMapFilters({ formId, mode, conditions, readOnly, disabled, onSave, onSearch }: {
+  formId: string; mode: string | null | undefined; conditions: RoomConditions; readOnly: boolean; disabled: boolean
+  onSave: (conditions: RoomConditions) => Promise<boolean>; onSearch: () => void
+}) {
+  const selectedMode = conditions.mode ?? mode ?? 'osu'
+  const filters = rangeOptions.map(option => ({
+    ...option, min: String(conditions['min_' + option.value] ?? ''), max: String(conditions['max_' + option.value] ?? ''),
+  })).filter(filter => filter.min || filter.max)
+  const [editing, setEditing] = useState<RangeFilter | null>(null)
+  const [error, setError] = useState('')
+  const available = rangeOptions.filter(option => !filters.some(filter => filter.value === option.value))
+  const existing = filters.find(filter => filter.value === editing?.value)
+
+  function openFilter(filter: RangeFilter) {
+    setError('')
+    setEditing(filter)
+  }
+
+  async function saveFilter(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!editing) return
+    const values = new FormData(event.currentTarget)
+    const min = String(values.get('min'))
+    const max = String(values.get('max'))
+    if (!min && !max) {
+      setError('請至少填寫一個範圍界限')
+      return
+    }
+    if (min && max && Number(min) > Number(max)) {
+      setError('下限不可大於上限')
+      return
+    }
+    const saved = await onSave({ ...conditions, mode: selectedMode, ['min_' + editing.value]: min, ['max_' + editing.value]: max })
+    if (saved) setEditing(null)
+    else setError('無法儲存條件，請再試一次')
+  }
+
+  return <>
+    <form id={formId} aria-labelledby={formId + '-title'} className="osu-random-filters" onSubmit={event => {
+      event.preventDefault()
+      if (!readOnly && !disabled && !editing) onSearch()
+    }}>
+      <h3 id={formId + '-title'}>隨機選歌設定</h3>
+      <div className="osu-random-controls">
+        <div className="osu-random-mode">
+          <label htmlFor={formId + '-mode'}>模式</label>
+          <Select inputId={formId + '-mode'} instanceId={formId + '-mode'} name="mode"
+            className="osu-member-select" classNamePrefix="osu-member" options={modeOptions}
+            value={modeOptions.find(option => option.value === selectedMode) ?? modeOptions[0]}
+            onChange={option => { if (option) void onSave({ ...conditions, mode: option.value }) }}
+            isDisabled={readOnly || disabled} isSearchable={false} />
+        </div>
+        {!readOnly && <button type="button" disabled={disabled || !available.length} aria-haspopup="dialog"
+          onClick={() => openFilter({ ...available[0], min: '', max: '' })}><Plus size={16} />添加條件</button>}
+      </div>
+      <div className="osu-filter-tags">
+        {filters.map(filter => {
+          const range = filter.min && filter.max ? `${filter.min} ~ ${filter.max}` : filter.min ? '≥ ' + filter.min : '≤ ' + filter.max
+          const text = filter.label + ' ' + range
+          return <div className="osu-filter-tag" key={filter.value}>
+            {readOnly ? <span>{text}</span> : <>
+              <button type="button" disabled={disabled} aria-haspopup="dialog" onClick={() => openFilter(filter)}>{text}</button>
+              <button type="button" disabled={disabled} aria-label={'移除' + filter.label + '範圍'}
+                onClick={() => void onSave({ ...conditions, mode: selectedMode, ['min_' + filter.value]: null, ['max_' + filter.value]: null })}><X size={15} /></button>
+            </>}
+          </div>
+        })}
+      </div>
+    </form>
+    {editing && <OsuDialog title={existing ? '編輯條件' : '添加條件'} busy={disabled} onClose={() => setEditing(null)}>
+      <form className="osu-dialog-form" onSubmit={saveFilter}>
+        {!existing && <Select aria-label="條件類型" className="osu-member-select" classNamePrefix="osu-member"
+          options={available} value={available.find(option => option.value === editing.value)}
+          menuPlacement="bottom" menuShouldScrollIntoView={false} minMenuHeight={0} maxMenuHeight={136}
+          getOptionLabel={option => option.label + '範圍'}
+          onChange={option => { if (option) openFilter({ ...option, min: '', max: '' }) }} isSearchable={false} />}
+        <fieldset className="osu-random-range">
+          <legend>{editing.label}範圍</legend>
+          <input type="number" min="0" step="any" name="min" defaultValue={editing.min} placeholder="下限" aria-label="下限" />
+          <span aria-hidden="true">~</span>
+          <input type="number" min="0" step="any" name="max" defaultValue={editing.max} placeholder="上限" aria-label="上限" />
+        </fieldset>
+        {error && <p role="alert" className="osu-error">{error}</p>}
+        <div className="osu-dialog-actions">
+          <button type="button" className="osu-secondary-button" onClick={() => setEditing(null)}>取消</button>
+          <button type="submit" disabled={disabled}>{existing ? '儲存' : '添加'}</button>
+        </div>
+      </form>
+    </OsuDialog>}
+  </>
+}
+
 function RoomDetail({ data, mutate, busy, revision, remaining, operationError, clearError }: { data: Overview; mutate: (path: string, body: object) => Promise<boolean>; busy: boolean; revision: number; remaining: number; operationError: string; clearError: () => void }) {
   const { id } = useParams()
   const navigate = useNavigate()
   const [detail, setDetail] = useState<RoomData | null>(null)
+  const searchFormId = useId()
+  const playlistInputId = useId()
   const [stopOpen, setStopOpen] = useState(false)
   const [error, setError] = useState('')
   useEffect(() => {
@@ -186,10 +288,16 @@ function RoomDetail({ data, mutate, busy, revision, remaining, operationError, c
   const { room, scores } = detail
   const listedRoom = data.rooms.find(item => item.id === room.id)
   const playlist = data.playlists.find(item => item.id === (listedRoom ? listedRoom.playlist_id : room.playlist_id))
+  const playlistOptions = [
+    { value: null, label: '不指定' },
+    ...data.playlists.map(item => ({ value: item.id, label: `${item.name}（${item.maps.length} 首）` })),
+  ]
   const canManage = Boolean(listedRoom?.can_manage)
   return <>
     <div className="osu-heading"><div><h2>{room.name}</h2><p>#{room.id} · {room.status}{room.owner_name && ` · 監聽者 ${room.owner_name}`}</p></div><div className="osu-actions">
-      {canManage && <button disabled={busy || !playlist?.maps.length} onClick={() => void mutate(`/rooms/${id}/random`, {})}>隨機選歌</button>}
+      {canManage && (playlist
+        ? <button disabled={busy || !playlist.maps.length} onClick={() => void mutate(`/rooms/${id}/random`, {})}>隨機選歌</button>
+        : <button type="submit" form={searchFormId} disabled={busy || !data.apiConfigured}>隨機選歌</button>)}
       {canManage && <button disabled={busy} aria-haspopup="dialog" onClick={() => { clearError(); setStopOpen(true) }}>停止監聽</button>}
       <button disabled={busy} onClick={() => void mutate(`/rooms/${id}/refresh`, {})}><RefreshCw size={16} />刷新({remaining})</button>
     </div></div>
@@ -204,9 +312,24 @@ function RoomDetail({ data, mutate, busy, revision, remaining, operationError, c
       </div>
     </OsuDialog>}
     <h3>目前歌曲</h3><CurrentBeatmap beatmap={detail.beatmap} id={room.beatmap_id} />
-    <div className="osu-form"><label>房間歌曲清單<select disabled={busy || !canManage} value={playlist?.id ?? ''} onChange={event => void mutate(`/rooms/${id}/playlist`, { playlist_id: event.target.value ? Number(event.target.value) : null })}><option value="">不指定</option>{data.playlists.map(item => <option key={item.id} value={item.id}>{item.name}（{item.maps.length} 首）</option>)}</select></label>
+    <div className="osu-form">
+      <div className="osu-room-playlist-picker">
+        <label htmlFor={playlistInputId}>房間歌曲清單</label>
+        <Select inputId={playlistInputId} instanceId={playlistInputId} className="osu-member-select" classNamePrefix="osu-member"
+          options={playlistOptions} value={playlistOptions.find(option => option.value === (playlist?.id ?? null))}
+          getOptionValue={option => String(option.value)} isDisabled={busy || !canManage}
+          noOptionsMessage={() => '沒有符合的歌曲清單'}
+          onChange={option => { if (option && option.value !== (playlist?.id ?? null)) {
+            void mutate(`/rooms/${id}/playlist`, { playlist_id: option.value })
+          } }} />
+      </div>
       {playlist && <Link className="osu-room-playlist-link" to={`/osu/playlists/${playlist.id}`}>查看歌曲清單</Link>}
     </div>
+    {!playlist && <RandomMapFilters key={id} formId={searchFormId} mode={detail.beatmap?.mode}
+      conditions={listedRoom?.random_conditions ?? room.random_conditions ?? {}}
+      readOnly={!canManage} disabled={busy || Boolean(listedRoom?.random_pending)}
+      onSave={conditions => mutate(`/rooms/${id}/conditions`, conditions)}
+      onSearch={() => { if (data.apiConfigured) void mutate(`/rooms/${id}/random`, {}) }} />}
     {error && <p role="alert">{error}</p>}
     <h3>目前玩家（{room.players.length}）</h3>
     <div className="osu-table"><table><thead><tr><th>玩家</th><th>Mods</th><th>累積分數</th><th>平均準確度</th></tr></thead><tbody>
