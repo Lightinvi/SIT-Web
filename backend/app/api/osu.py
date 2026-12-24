@@ -605,12 +605,14 @@ def player(uid):
             profile = tx.query('SELECT global_rank,country_rank,pp FROM osu_player_statistics WHERE user_id=? AND mode=?',
                                (uid, modes[0])) if len(modes) == 1 else []
             summary.update(profile[0] if profile else {'global_rank': None, 'country_rank': None, 'pp': None})
-            previous = tx.query("""SELECT global_rank,country_rank,pp FROM osu_player_statistics_history
-                WHERE user_id=? AND mode=? AND recorded_on=date('now','-7 days')""",
+            previous = tx.query("""SELECT recorded_on,global_rank,country_rank,pp FROM osu_player_statistics_history
+                WHERE user_id=? AND mode=? AND recorded_on BETWEEN date('now','-7 days') AND date('now')
+                ORDER BY recorded_on""",
                 (uid, modes[0])) if len(modes) == 1 else []
-            baseline = previous[0] if previous else {}
             for field in ('global_rank', 'country_rank', 'pp'):
+                baseline = next((row for row in previous if row[field] is not None), {})
                 current, old = summary[field], baseline.get(field)
+                summary[field + '_baseline_date'] = baseline.get('recorded_on')
                 summary[field + '_change_7d'] = (current - old if field == 'pp' else old - current) if current is not None and old is not None else None
             previous_totals = tx.query(summary_sql + " AND julianday(played_at)<=julianday('now','-7 days')", (uid,))[0]
             for field in ('plays', 'total_score', 'average_accuracy', 'count_300', 'count_100', 'count_50', 'count_miss'):

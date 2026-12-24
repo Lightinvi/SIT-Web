@@ -439,7 +439,9 @@ class OsuTests(unittest.TestCase):
                 ensure_schema(tx)
                 tx.execute("INSERT INTO osu_player_statistics VALUES (10,'osu',100,20,1234.5)")
                 tx.execute("""INSERT INTO osu_player_statistics_history VALUES
-                    (10,'osu',date('now','-7 days'),150,15,1200),
+                    (10,'osu',date('now','-7 days'),150,NULL,NULL),
+                    (10,'osu',date('now','-2 days'),130,15,1200),
+                    (10,'osu',date('now'),100,20,1234.5),
                     (10,'taiko',date('now','-7 days'),50,10,999)""")
                 for game, played_at, accuracy, passed in (
                     (1, '-8 days', .8, 1), (2, '-1 days', 1.0, 1), (3, '-1 days', .1, 0),

@@ -130,7 +130,9 @@ def sync_selected_player(sql, uid, token, username):
                         (user_id,mode,recorded_on,global_rank,country_rank,pp)
                         VALUES (?,?,date('now'),?,?,?)
                         ON CONFLICT(user_id,mode,recorded_on) DO UPDATE SET
-                        global_rank=excluded.global_rank,country_rank=excluded.country_rank,pp=excluded.pp""",
+                        global_rank=COALESCE(osu_player_statistics_history.global_rank,excluded.global_rank),
+                        country_rank=COALESCE(osu_player_statistics_history.country_rank,excluded.country_rank),
+                        pp=COALESCE(osu_player_statistics_history.pp,excluded.pp)""",
                         (uid, mode, statistics.get('global_rank'), statistics.get('country_rank'), statistics.get('pp')))
                     rank_history = user.get('rank_history') or {}
                     ranks = rank_history.get('data') or []

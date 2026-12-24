@@ -694,6 +694,7 @@ type PlayerSummary = {
   count_300: number; count_100: number; count_50: number; count_miss: number
   global_rank: number | null; country_rank: number | null; pp: number | null
   global_rank_change_7d: number | null; country_rank_change_7d: number | null
+  global_rank_baseline_date: string | null; country_rank_baseline_date: string | null; pp_baseline_date: string | null
   pp_change_7d: number | null; average_accuracy_change_7d: number | null
   plays_change_7d: number; total_score_change_7d: number
   count_300_change_7d: number; count_100_change_7d: number; count_50_change_7d: number; count_miss_change_7d: number
@@ -822,11 +823,11 @@ function Records({ data }: { data: Overview }) {
     }
   }, [selectedId, nextOffset, modeQuery])
 
-  const stats: { label: string; value: string; change?: number | null; percent?: boolean }[] = [
+  const stats: { label: string; value: string; change?: number | null; baselineDate?: string | null; percent?: boolean }[] = [
     { label: '紀錄次數', value: number(summary?.plays ?? 0), change: summary?.plays_change_7d ?? null },
-    { label: '全球排名', value: summary?.global_rank == null ? '—' : '#' + number(summary.global_rank), change: summary?.global_rank_change_7d ?? null },
-    { label: '國內排名', value: summary?.country_rank == null ? '—' : '#' + number(summary.country_rank), change: summary?.country_rank_change_7d ?? null },
-    { label: 'PP', value: summary?.pp == null ? '—' : number(Number(summary.pp.toFixed(2))), change: summary?.pp_change_7d ?? null },
+    { label: '全球排名', value: summary?.global_rank == null ? '—' : '#' + number(summary.global_rank), change: summary?.global_rank_change_7d ?? null, baselineDate: summary?.global_rank_baseline_date },
+    { label: '國內排名', value: summary?.country_rank == null ? '—' : '#' + number(summary.country_rank), change: summary?.country_rank_change_7d ?? null, baselineDate: summary?.country_rank_baseline_date },
+    { label: 'PP', value: summary?.pp == null ? '—' : number(Number(summary.pp.toFixed(2))), change: summary?.pp_change_7d ?? null, baselineDate: summary?.pp_baseline_date },
     { label: '平均準確度', value: accuracyText(summary?.average_accuracy), change: summary?.average_accuracy_change_7d ?? null, percent: true },
     { label: '累積分數', value: cumulativeScore(summary?.total_score ?? 0), change: summary?.total_score_change_7d ?? null },
     { label: '300', value: number(summary?.count_300 ?? 0), change: summary?.count_300_change_7d ?? null },
@@ -834,12 +835,12 @@ function Records({ data }: { data: Overview }) {
     { label: '50', value: number(summary?.count_50 ?? 0), change: summary?.count_50_change_7d ?? null },
     { label: 'MISS', value: number(summary?.count_miss ?? 0), change: summary?.count_miss_change_7d ?? null },
   ]
-  function renderStat({ label, value, change, percent }: typeof stats[number]) {
+  function renderStat({ label, value, change, baselineDate, percent }: typeof stats[number]) {
     const delta = change == null ? null : Number((change * (percent ? 100 : 1)).toFixed(2))
     const changeText = delta == null ? '—' : (delta > 0 ? '+' : '') + (percent ? delta.toFixed(2) + '%' : label === '累積分數' ? cumulativeScore(delta) : number(delta))
     return <div key={label}><span>{label}</span><strong className="osu-stat-value">{value}
       {change !== undefined && <small className={`osu-stat-change${delta == null || delta === 0 ? '' : delta > 0 ? ' positive' : ' negative'}`}
-        title={delta == null ? '尚無七天前的資料' : '近 7 天變化'}>({changeText})</small>}
+        title={delta == null ? '尚無可比較資料' : baselineDate ? `與 ${baselineDate}（UTC）的紀錄相比` : '近 7 天變化'}>({changeText})</small>}
     </strong></div>
   }
 
