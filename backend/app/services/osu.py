@@ -109,7 +109,8 @@ def ensure_schema(tx):
     for column, kind in (('accuracy', 'REAL'), ('max_combo', 'INTEGER'), ('mode', 'TEXT'),
                          ('mods', 'TEXT'), ('pp', 'REAL'), ('api_score_id', 'TEXT'),
                          ('legacy_score_id', 'TEXT'), ('game_started_at', 'TEXT'),
-                         ('metadata_checked', 'INTEGER NOT NULL DEFAULT 0'), ('passed', 'INTEGER')):
+                         ('metadata_checked', 'INTEGER NOT NULL DEFAULT 0'), ('passed', 'INTEGER'),
+                         ('pp_checks', 'INTEGER NOT NULL DEFAULT 0')):
         if column not in score_columns:
             tx.execute(f'ALTER TABLE osu_scores ADD COLUMN {column} {kind}')
     if 'passed' not in score_columns:
@@ -294,6 +295,20 @@ def score_ids(score):
     return (str(api_id) if api_id else None, str(legacy_id) if legacy_id else None)
 
 
+def score_reference(score, mode):
+    """Normalize the fields used to match a public score to a multiplayer round."""
+    api_id, legacy_id = score_ids(score)
+    value = score.get('score')
+    if value is None:
+        value = score.get('legacy_total_score') or score.get('total_score', 0)
+    return {
+        'user_id': score.get('user_id'), 'beatmap_id': score.get('beatmap_id') or (score.get('beatmap') or {}).get('id'),
+        'mode': score_mode(score, mode), 'played_at': score.get('ended_at') or score.get('created_at'),
+        'score': value, 'accuracy': score.get('accuracy'), 'max_combo': score.get('max_combo'),
+        'api_score_id': api_id, 'legacy_score_id': legacy_id,
+    }
+
+
 def score_passed(score):
     for value in (score.get('passed'), (score.get('match') or {}).get('pass')):
         if isinstance(value, (bool, int)) and value in (0, 1):
@@ -391,6 +406,46 @@ def sync_match(sql, api, room, *, existing_only=False, cancel=None):
                    (int(time.time()), bool(pages[0]['match'].get('end_time')), room['id']))
 
 
+def fill_room_pp(sql, api, rid, cancel):
+    """Only update matching room scores. Never import unrelated profile plays."""
+    with sql.transaction() as tx:
+        players = tx.query(f"""SELECT m.user_id,COALESCE(m.mode,'osu') AS mode,
+            GROUP_CONCAT(DISTINCT m.beatmap_id) AS beatmap_ids
+            FROM osu_scores m WHERE m.room_id=? AND m.pp IS NULL AND m.passed IS NOT 0
+            AND m.pp_checks<3 AND NOT EXISTS (
+                SELECT 1 FROM osu_profile_scores p WHERE p.pp IS NOT NULL AND {PROFILE_MATCH})
+            GROUP BY m.user_id,COALESCE(m.mode,'osu')
+            ORDER BY MIN(m.pp_checks),MAX(m.played_at) DESC LIMIT 16""", (rid,))
+    for player in players:
+        if cancel.is_set():
+            return
+        uid, mode = player['user_id'], player['mode']
+        beatmap_ids = set(player['beatmap_ids'].split(','))
+        try:
+            recent = api.get(f'users/{uid}/scores/recent?mode={mode}&limit=100', version='20220705')
+            if not isinstance(recent, list):
+                return
+            references = [(score_reference(score, mode), score['pp']) for score in recent
+                          if score.get('pp') is not None and score.get('user_id') == uid]
+        except (OSError, ValueError, KeyError, TypeError):
+            return
+        if cancel.is_set():
+            return
+        with sql.transaction(immediate=True) as tx:
+            for reference, pp in references:
+                if str(reference['beatmap_id']) not in beatmap_ids or not reference['played_at']:
+                    continue
+                tx.execute(f"""WITH p AS (SELECT :user_id AS user_id,:beatmap_id AS beatmap_id,
+                    :mode AS mode,:played_at AS played_at,:score AS score,:accuracy AS accuracy,
+                    :max_combo AS max_combo,:api_score_id AS api_score_id,:legacy_score_id AS legacy_score_id)
+                    UPDATE osu_scores AS m SET pp=:pp WHERE m.room_id=:rid AND m.pp IS NULL
+                    AND m.passed IS NOT 0 AND EXISTS (SELECT 1 FROM p WHERE {PROFILE_MATCH})""",
+                    {**reference, 'rid': rid, 'pp': pp})
+            tx.execute("""UPDATE osu_scores SET pp_checks=pp_checks+1
+                WHERE room_id=? AND user_id=? AND COALESCE(mode,'osu')=? AND pp IS NULL
+                AND passed IS NOT 0 AND pp_checks<3""", (rid, uid, mode))
+
+
 class IrcAuthenticationError(ConnectionError):
     pass
 
@@ -399,6 +454,8 @@ class Monitor:
     def __init__(self, sql, credential=None, password=''):
         self.sql = sql
         self.api = OsuAPI()
+        self.pp_api = OsuAPI()
+        self.pp_workers = {}
         credential = credential or {}
         self.owner_id = credential.get('discord_user_id')
         self.osu_user_id = credential.get('osu_user_id')
@@ -630,6 +687,7 @@ class Monitor:
                 active = {room['id'] for room in rooms}
                 for room in requested - active:
                     self.send(f'PART #mp_{room}')
+                    self.pp_workers.pop(room, None)
                     self.joined.discard(room)
                     self.settings_received.discard(room)
                     last_poll.pop(room, None)
@@ -661,6 +719,13 @@ class Monitor:
                         last_score_poll[rid] = now
                         try:
                             sync_match(self.sql, self.api, room, cancel=self.stop_event)
+                            worker = self.pp_workers.get(rid)
+                            if not worker or not worker.is_alive():
+                                worker = threading.Thread(target=fill_room_pp,
+                                    args=(self.sql, self.pp_api, rid, self.stop_event),
+                                    daemon=True, name='osu-room-pp')
+                                self.pp_workers[rid] = worker
+                                worker.start()
                         except (OSError, ValueError, KeyError, TypeError):
                             self.status(rid, 'IRC 已連線，成績同步失敗' if rid in self.settings_received else '等待房間資料／成績同步失敗')
 

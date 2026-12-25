@@ -8,7 +8,7 @@ from uuid import uuid4
 import threading
 
 from app.services.osu import (OsuAPI, enrich_match_score, ensure_schema, match_pages,
-                             match_score_attributes, map_title, score_ids, score_mode, score_mods, score_passed, store_beatmap)
+                             match_score_attributes, map_title, score_reference, score_mods, score_passed, store_beatmap)
 
 MODES = ('osu', 'taiko', 'fruits', 'mania')
 SYNC_TIMEOUT = 600
@@ -26,16 +26,13 @@ def sync_status(tx, uid):
 
 def profile_score(uid, username, mode, score):
     beatmap = score.get('beatmap') or {}
-    bid = score.get('beatmap_id') or beatmap.get('id')
-    played = score.get('ended_at') or score.get('created_at')
+    reference = score_reference(score, mode)
+    bid, played = reference['beatmap_id'], reference['played_at']
     if not bid or not played or score.get('user_id', uid) != uid:
         return None
-    mode = score_mode(score, mode)
-    value = score.get('score')
-    if value is None:
-        value = score.get('legacy_total_score') or score.get('total_score', 0)
+    mode, value = reference['mode'], reference['score']
     mods = score_mods(score.get('mods'))
-    api_id, legacy_id = score_ids(score)
+    api_id, legacy_id = reference['api_score_id'], reference['legacy_score_id']
     # Recent failed plays may have no persistent score ID.
     identity = f'api:{api_id}' if api_id else f'legacy:{legacy_id}' if legacy_id else None
     if identity is None:

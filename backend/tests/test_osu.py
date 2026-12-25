@@ -6,7 +6,7 @@ from unittest.mock import MagicMock, patch
 
 from app import create_app
 from app.models.member import ensure_member_schema
-from app.services.osu import Monitor, MonitorSupervisor, ensure_schema, sync_match
+from app.services.osu import Monitor, MonitorSupervisor, ensure_schema, fill_room_pp, sync_match
 from app.services.osu_accounts import ensure_account_schema
 from app.services.osu_irc import decrypt_password, save_irc
 from app.sql import SQLManager
@@ -155,6 +155,15 @@ class OsuTests(unittest.TestCase):
                 }):
                     sync_match(sql, monitor.api, detail)
                     sync_match(sql, monitor.api, detail)
+                recent = {'user_id': 9, 'beatmap_id': 34, 'ended_at': '2099-01-01T00:00:06Z',
+                          'legacy_total_score': 555, 'accuracy': .9575, 'max_combo': 123, 'pp': 42.5}
+                with patch.object(monitor.pp_api, 'get', return_value=[
+                    {**recent, 'beatmap_id': 35, 'pp': 100}, {**recent, 'max_combo': 12, 'pp': 200}, recent,
+                ]) as get:
+                    fill_room_pp(sql, monitor.pp_api, 123, monitor.stop_event)
+                    fill_room_pp(sql, monitor.pp_api, 123, monitor.stop_event)
+                    get.assert_called_once_with('users/9/scores/recent?mode=osu&limit=100', version='20220705')
+                self.assertEqual(client.get('/api/osu/rooms/123').json['scores'][0]['pp'], 42.5)
                 history = client.get('/api/osu/players/9').json['scores']
                 self.assertEqual(len(history), 1)
                 self.assertEqual(history[0]['statistics']['count_300'], 10)
